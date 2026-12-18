@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Localisation</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#15803d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Loc">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+html,body{margin:0;height:100%;font-family:sans-serif}
+body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+header{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;font-weight:700}
+#roue{background:none;border:0;font-size:24px}
+#menu{background:none;border:0;font-size:20px;padding:0 6px}
+.bloc{padding:0 8px 8px;text-align:center}
+#carte{flex:1;min-height:260px}
+#liste{max-height:28%;overflow:auto}
+.ligne{padding:10px;border-top:1px solid #ddd;font-size:14px}
+input{width:100%;box-sizing:border-box;padding:12px;font-size:16px;margin-top:6px}
+.act{width:100%;padding:11px 4px;margin-top:6px;border:0;border-radius:8px;background:#15803d;color:#fff;font-weight:700}
+.rouge{background:#dc2626}
+.grille{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+body.reduit #admin{display:none}
+body.reduit #liste{max-height:22%}
+body.reduit #menu{position:fixed;bottom:14px;right:14px;background:#15803d;color:#fff;border-radius:50%;width:46px;height:46px;font-size:20px;box-shadow:0 4px 12px rgba(0,0,0,.35);z-index:9997}
+[hidden]{display:none!important}
+#instal{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#15803d;color:#fff;padding:12px 22px;border:0;border-radius:24px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,.3);z-index:9999;font-size:15px}
+#login{position:fixed;inset:0;height:100dvh;background:#0f172ae6;display:flex;flex-direction:column;justify-content:center;padding:24px;z-index:10000;overflow:auto}
+#login .box{background:#fff;border-radius:14px;padding:18px;max-width:340px;margin:0 auto;width:100%;position:relative;z-index:1}
+#mdp{-webkit-text-security:disc;letter-spacing:4px;text-align:center}
+#toasts{position:fixed;bottom:80px;left:0;right:0;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;z-index:9998}
+.toast{background:#111;color:#fff;padding:10px 16px;border-radius:22px;font-size:14px;max-width:90vw;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+.toast.r{background:#dc2626}
+.pin::before{content:"";position:absolute;top:-10px;left:50%;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-bottom:9px solid #ef4444;transform:translateX(-50%) rotate(var(--cap,0deg));transform-origin:50% 24px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.4))}
+.pin{position:relative}
+.pin::after{content:"";position:absolute;top:-8px;left:50%;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-bottom:8px solid #fff;transform:translateX(-50%) rotate(var(--az,0deg));transform-origin:50% 22px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6))}
+.pin{width:30px;height:30px;border-radius:50%;color:#fff;font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+body.noir #carte{filter:invert(1) hue-rotate(180deg)}
+#qrbox,#msgbox,#askbox{position:fixed;inset:0;background:#0f172ae6;display:flex;flex-direction:column;justify-content:center;align-items:center;z-index:10000;padding:24px;gap:12px}
+#qrbox div,#msgbox .box,#askbox .box{background:#fff;border-radius:14px;padding:18px;max-width:340px;width:100%}
+.leaflet-tooltip{text-align:center;line-height:1.25;font-size:13px;padding:3px 8px}
+.leaflet-tooltip b{display:block}
+.leaflet-tooltip i{font-style:normal;font-weight:700}
+#badgeCarte{position:absolute;left:10px;bottom:34px;background:#111;color:#fff;padding:8px 14px;border-radius:22px;font-weight:700;font-size:18px;z-index:1000;box-shadow:0 2px 8px rgba(0,0,0,.4);pointer-events:none}
+#badgeParc{position:absolute;left:10px;bottom:84px;background:#166534;color:#fff;padding:7px 12px;border-radius:20px;font-weight:700;font-size:14px;z-index:1000;box-shadow:0 2px 8px rgba(0,0,0,.4);pointer-events:none;max-width:80%}
+.chrono{position:fixed;top:60px;right:12px;background:#111;color:#fff;padding:6px 12px;border-radius:20px;font-weight:700;z-index:9997}
+</style></head><body>
+<header><span>📍 Localisation</span><span><button id="menu" hidden>▾ Réduire</button><button id="roue">⚙️</button></span></header>
+<div class="bloc" id="membre">
+  <div id="etat">L'administrateur verra ton nom et ta position.</div>
+  <input id="nom" maxlength="30" placeholder="Ton nom">
+  <input id="tel" placeholder="N° SOS (ex: +229...)" maxlength="20">
+  <button class="act" id="go">Partager ma position</button>
+  <button class="act" id="demande" hidden>📍 Demander à partager</button>
+  <button class="act rouge" id="sos" hidden>SOS</button>
+  <button class="act" id="photoBtn" hidden>📸 Envoyer photo</button>
+  <button class="act" id="danger" hidden>🆘 Discret</button>
+  <button class="act" id="gpsQualite" hidden>📶 GPS</button>
+  <button class="act" id="dernierePos">📍 Dernière pos</button>
+  <button class="act" id="itinM" hidden>🧭 Itinéraire</button>
+  <button class="act" id="msgAdmin">✉️ Écrire à l'admin</button>
+  <button class="act" id="effacerMesPas">🧹 Mes pas</button>
+  <button class="act" id="recaler" hidden>🎯 Recaler GPS</button>
+  <button class="act" id="silence" hidden>🔇 Silence</button>
+  <button class="act" id="pause" hidden>Pause 15 min</button>
+  <button class="act rouge" id="stop" hidden>Arrêter le partage</button>
+</div>
+<div class="bloc" id="admin" hidden>
+  <div id="total">En attente...</div>
+  <div id="fiche"></div>
+  <input id="cherche" placeholder="🔍 Chercher un nom">
+  <div class="grille">
+    <button class="act" id="tous">Voir tous</button>
+    <button class="act" id="moi">Ma position</button>
+    <button class="act" id="route">Itinéraire</button>
+    <button class="act" id="sat">Satellite</button>
+    <button class="act" id="zone">Zone 200 m</button>
+    <button class="act" id="rassemblement">📍 Rassemblement</button>
+    <button class="act" id="mesurer">📏 Mesurer</button>
+    <button class="act" id="vmaxs">🚗 Vmaxs</button>
+    <button class="act" id="chrono">⏱️ Chrono</button>
+    <button class="act" id="csv">📤 CSV</button>
+    <button class="act" id="graphe">🕸️ Graphe</button>
+    <button class="act" id="connexions">📡 Connexions</button>
+    <button class="act" id="routage">🔀 Routage</button>
+    <button class="act" id="heatmap">🎨 Heatmap</button>
+    <button class="act" id="inactif">🕵️ Inactivité</button>
+    <button class="act" id="boussole">🧭 Boussole</button>
+    <button class="act" id="recentrer">🎯 Recentrer</button>
+    <button class="act" id="vocal">🎙️ Vocal</button>
+    <button class="act" id="statut">🚦 Statuts</button>
+    <button class="act" id="spark">📊 Vitesse</button>
+    <button class="act" id="proj">Projection</button>
+    <button class="act" id="traces">Traces</button>
+    <button class="act" id="prox">Proximité ✖</button>
+    <button class="act" id="lieu">Lieu</button>
+    <button class="act" id="rdv">RDV</button>
+    <button class="act" id="rejeu">Rejouer</button>
+    <button class="act" id="noir">Mode noir</button>
+    <button class="act" id="gpx">Exporter</button>
+    <button class="act" id="suivre">Suivre ✖</button>
+    <button class="act" id="retirer">Retirer</button>
+    <button class="act" id="plein">Plein écran</button>
+    <button class="act" id="qr">QR rejoindre</button>
+    <button class="act rouge" id="alerte">🚨 Alerte rouge</button>
+    <button class="act" id="journal">📜 Journal</button>
+    <button class="act" id="histo">💾 Historique</button>
+    <button class="act" id="msg">Message</button>
+    <button class="act" id="msgpriv">Message privé</button>
+    <button class="act" id="poursuite">🚔 Poursuite</button>
+    <button class="act" id="itin">🧭 Aller vers…</button>
+    <button class="act" id="itinMulti">🧭 Itinéraire à la carte</button>
+    <button class="act" id="parcours">🛣️ Tracer un parcours</button>
+    <button class="act" id="parcoursUndo" hidden>↩ Retirer le dernier point</button>
+    <button class="act" id="ptMarquer">📌 Marquer un point</button>
+    <button class="act" id="posAdmin">📡 Ma pos → membres</button>
+    <button class="act" id="photoAdmin">📸 Photo au membre</button>
+    <button class="act rouge" id="effacerPas">🧹 Effacer les pas</button>
+    <button class="act rouge" id="fermer">Fermer</button>
+  </div>
+  <div id="info"></div>
+</div>
+<div id="carte"></div>
+<div id="liste" hidden></div>
+<button id="instal" hidden>📲 Installer l'application</button>
+<div id="login" hidden>
+  <div class="box">
+    <div style="text-align:center;font-weight:700;margin-bottom:8px">🔐 Accès administrateur</div>
+    <input id="mdp" type="password" placeholder="Mot de passe" autocomplete="off" inputmode="text" enterkeyhint="go" autocapitalize="off" spellcheck="false">
+    <button class="act" id="ok">Entrer</button>
+    <button class="act rouge" id="annul">Annuler</button>
+  </div>
+</div>
+<div id="qrbox" hidden>
+  <div id="qrimg"></div>
+  <div style="color:#fff;font-size:13px;text-align:center;max-width:300px">Fais scanner ce QR code par les membres.</div>
+  <div style="color:#fff;font-size:11px;text-align:center;word-break:break-all;max-width:340px" id="qrurl"></div>
+  <button class="act" id="qrclose" style="max-width:200px">Fermer</button>
+</div>
+<div id="msgbox" hidden>
+  <div class="box">
+    <div style="text-align:center;font-weight:700;margin-bottom:8px">✉️ Message au groupe</div>
+    <input id="msgtxt" placeholder="Message court" maxlength="120">
+    <button class="act" id="msgsend">Envoyer</button>
+    <button class="act rouge" id="msgcancel">Annuler</button>
+  </div>
+</div>
+<div id="askbox" hidden>
+  <div class="box">
+    <div style="text-align:center;font-weight:700;margin-bottom:8px" id="asknom">📍 Demande</div>
+    <button class="act" id="askok">Accepter</button>
+    <button class="act rouge" id="askno">Refuser</button>
+  </div>
+</div>
+<div id="alerteBox" hidden style="position:fixed;inset:0;background:#dc2626;color:#fff;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;z-index:10001;text-align:center;gap:16px">
+  <div style="font-size:48px">🚨</div>
+  <div style="font-size:20px;font-weight:700">ORDRE D'URGENCE</div>
+  <div id="alerteTxt" style="font-size:16px;max-width:300px"></div>
+  <button class="act" id="alerteOk" style="background:#fff;color:#dc2626;max-width:200px">J'ai compris</button>
+</div>
+<div id="journalBox" hidden style="position:fixed;inset:0;background:#0f172ae6;display:flex;flex-direction:column;justify-content:center;padding:24px;z-index:10000">
+  <div style="background:#fff;border-radius:14px;padding:18px;max-width:420px;margin:0 auto;width:100%;max-height:80vh;overflow:auto">
+    <div style="font-weight:700;margin-bottom:8px;text-align:center">📜 Journal d'événements</div>
+    <div id="journalList" style="font-size:13px;line-height:1.6"></div>
+    <button class="act" id="journalClose" style="margin-top:12px">Fermer</button>
+    <button class="act rouge" id="journalClear">Effacer</button>
+  </div>
+</div>
+<div id="modalGenerique" hidden style="position:fixed;inset:0;background:#0f172ae6;display:flex;flex-direction:column;justify-content:center;padding:24px;z-index:10002">
+  <div style="background:#fff;border-radius:14px;padding:18px;max-width:420px;margin:0 auto;width:100%;max-height:80vh;overflow:auto">
+    <div id="modalTitre" style="font-weight:700;text-align:center;margin-bottom:8px"></div>
+    <div id="modalContenu" style="font-size:13px;line-height:1.6"></div>
+    <button class="act" id="modalFermer" style="margin-top:12px">Fermer</button>
+  </div>
+</div>
+<div id="toasts"></div>
+<input type="file" id="photoInput" accept="image/*" capture="environment" style="display:none">
+<input type="file" id="photoAdminInput" accept="image/*" style="display:none">
+<div id="photoModal" hidden style="position:fixed;inset:0;background:#000000cc;display:flex;flex-direction:column;justify-content:center;align-items:center;z-index:10002;padding:20px;gap:12px">
+  <img id="photoModalImg" style="max-width:90vw;max-height:70vh;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.5)">
+  <div id="photoModalTxt" style="color:#fff;font-size:13px;text-align:center;max-width:340px"></div>
+  <button class="act" id="photoModalClose" style="max-width:200px">Fermer</button>
+</div>
+<div id="boussoleBox" hidden style="position:fixed;top:60px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:8px 16px;border-radius:24px;font-weight:700;z-index:9997;font-size:14px"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="https://unpkg.com/qrcodejs@1.0.0/qrcode.min.js"></script>
+<script src="app.js?v=1"></script>
+<script>
+let promptInst;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); promptInst = e; document.getElementById('instal').hidden = false; });
+document.getElementById('instal').onclick = async () => { if (!promptInst) return; promptInst.prompt(); await promptInst.userChoice; promptInst = null; document.getElementById('instal').hidden = true; };
+window.addEventListener('appinstalled', () => { document.getElementById('instal').hidden = true; });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body></html>
