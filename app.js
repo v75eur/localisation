@@ -721,3 +721,241 @@ function admin(cfg, mq) {
 
   const vise = () => gens.get(choisi) || (toast('Touche d\'abord un nom.'), null);
   const arreter = () => { guide = false; trajet.setLatLngs([]); el('info').textContent = ''; el('route').textContent = 'Itinéraire'; };
+
+  // ---- Boutons de base ----
+  el('cherche').oninput = afficher;
+  el('tous').onclick = () => { choisi = null; arreter(); if (gens.size) carte.fitBounds([...gens.values()].map(x => x.point.getLatLng()), { padding: [40, 40], maxZoom: 17 }); };
+  el('moi').onclick = () => { choisi = null; arreter(); maPos ? carte.setView([maPos.lat, maPos.lng], 17) : toast('Position pas encore trouvée.'); };
+  el('route').onclick = () => { if (guide) return arreter(); if (!vise()) return; if (!maPos) return toast('Ta position n\'est pas encore trouvée.'); guide = true; el('route').textContent = 'Stop'; calculer(); };
+  el('sat').onclick = () => { if (carte.hasLayer(plan)) { plan.remove(); satellite.addTo(carte); } else { satellite.remove(); plan.addTo(carte); } };
+  const btnPoly = document.createElement('button');
+  btnPoly.className = 'act'; btnPoly.id = 'poly'; btnPoly.textContent = 'Polygone';
+  el('zone').parentElement.appendChild(btnPoly);
+  btnPoly.onclick = () => {
+    if (poly && !attendrePoly) { poly.remove(); poly = null; polyPts = []; btnPoly.textContent = 'Polygone'; return; }
+    attendrePoly = true; polyPts = [];
+    if (poly) { poly.remove(); poly = null; }
+    btnPoly.textContent = '... tracer'; toast('Touche la carte 3+ fois pour tracer un polygone');
+  };
+  el('zone').onclick = () => {
+    if (zone) { zone.remove(); zone = null; el('zone').textContent = 'Zone 200 m'; return; }
+    const x = vise(); if (!x) return;
+    zone = L.circle([x.p.lat, x.p.lng], { radius: 200, color: '#f59e0b' }).addTo(carte);
+    dehors = false; el('zone').textContent = 'Retirer zone';
+  };
+  el('proj').onclick = () => { proj = !proj; el('proj').textContent = proj ? 'Projection ✔' : 'Projection'; gens.forEach(projeter); };
+  el('traces').onclick = () => { traces = !traces; el('traces').textContent = traces ? 'Traces' : 'Traces ✖'; gens.forEach(x => x.trace.setStyle({ opacity: traces ? 0.7 : 0 })); };
+  el('prox').onclick = () => { prox = !prox; el('prox').textContent = prox ? 'Proximité ✔' : 'Proximité ✖'; };
+  el('noir').onclick = () => document.body.classList.toggle('noir');
+  el('lieu').onclick = () => {
+    const x = gens.get(choisi), pos = x ? x.p : maPos;
+    if (!pos) return toast('Choisis une personne ou attends ta position.');
+    const nom = (prompt('Nom du lieu :') || '').trim().slice(0, 30);
+    if (!nom) return;
+    const l = { nom, lat: pos.lat, lng: pos.lng, r: 100 };
+    lieux.push(l); dessinerLieu(l); sauver(); toast('Lieu enregistré : ' + nom);
+  };
+  let mesurePts = [], mesureLine = null, mesureActive = false;
+  carte.on('click', e => {
+    if (attendrePoly) {
+      polyPts.push(e.latlng);
+      if (poly) poly.setLatLngs(polyPts); else poly = L.polygon(polyPts, { color: '#8b5cf6', weight: 2, fillOpacity: 0.15 }).addTo(carte);
+      if (polyPts.length >= 3) { polyPts = []; attendrePoly = false; toast('Zone polygone créée (' + poly.getLatLngs()[0].length + ' points)'); }
+      return;
+    }
+    if (mesureActive) {
+      mesurePts.push(e.latlng);
+      if (mesurePts.length === 2) {
+        mesureLine = L.polyline(mesurePts, { color: '#f59e0b', weight: 4 }).addTo(carte);
+        toast('📏 Distance : ' + fm(mesurePts[0].distanceTo(mesurePts[1])));
+        mesurePts = []; mesureActive = false;
+      }
+      return;
+    }
+    if (!attendreRdv) return;
+    attendreRdv = false;
+    const t = document.createElement('span'); t.textContent = 'RDV';
+    rdv = L.circleMarker(e.latlng, { radius: 12, color: '#fff', weight: 3, fillColor: '#f59e0b', fillOpacity: 1 }).addTo(carte).bindTooltip(t, { permanent: true });
+    el('rdv').textContent = 'RDV ✖';
+    mq.publish(groupe + 'rdv', JSON.stringify({ lat: e.latlng.lat, lng: e.latlng.lng }), { retain: true }); afficher();
+  });
+  el('rdv').onclick = () => {
+    if (rdv) { rdv.remove(); rdv = null; el('rdv').textContent = 'RDV'; mq.publish(groupe + 'rdv', '', { retain: true }); return afficher(); }
+    attendreRdv = true; toast('Touche la carte pour placer le RDV.');
+  };
+  el('mesurer').onclick = () => {
+    if (mesureLine) { mesureLine.remove(); mesureLine = null; mesurePts = []; mesureActive = false; return toast('📏 Mesure effacée'); }
+    mesurePts = []; mesureActive = true; toast('📏 Touche 2 points sur la carte');
+  };
+  el('rejeu').onclick = () => {
+    if (rejeu) { clearInterval(rejeu.i); rejeu.m.remove(); rejeu = null; el('rejeu').textContent = 'Rejouer'; el('info').textContent = ''; return; }
+    const x = vise(); if (!x) return;
+    if (x.histo.length < 2) return toast('Pas assez de points.');
+    let n = 0;
+    const m = L.circleMarker([x.histo[0].lat, x.histo[0].lng], { radius: 10, color: '#fff', fillColor: '#f97316', fillOpacity: 1 }).addTo(carte);
+    rejeu = { m, i: setInterval(() => { const h = x.histo[n++]; if (!h) return el('rejeu').click(); m.setLatLng([h.lat, h.lng]); el('info').textContent = '⏪ ' + new Date(h.t).toLocaleTimeString(); }, 100) };
+    el('rejeu').textContent = 'Stop rejeu';
+  };
+  el('gpx').onclick = () => {
+    const x = vise(); if (!x) return;
+    const gpx = '<?xml version="1.0"?><gpx version="1.1" creator="localisation"><trk><trkseg>' + x.histo.map(p => `<trkpt lat="${p.lat}" lon="${p.lng}"><time>${new Date(p.t).toISOString()}</time></trkpt>`).join('') + '</trkseg></trk></gpx>';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([gpx])); a.download = 'trajet.gpx'; a.click();
+  };
+  el('retirer').onclick = () => {
+    const x = vise(); if (!x || !confirm('Retirer ' + x.p.nom + ' ?')) return;
+    mq.publish(groupe + 'retirer', choisi, { retain: false });
+    mq.publish(groupe + choisi, '', { retain: true });
+    toast('🚫 ' + x.p.nom + ' retiré');
+  };
+  el('plein').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  el('suivre').onclick = () => { suivi = !suivi; el('suivre').textContent = suivi ? 'Suivre ✔' : 'Suivre ✖'; };
+  el('qr').onclick = () => {
+    const url = location.origin + location.pathname + '?g=' + cfg.g;
+    el('qrurl').textContent = url; el('qrimg').innerHTML = '';
+    try { new QRCode(el('qrimg'), { text: url, width: 240, height: 240 }); } catch (e) { el('qrimg').textContent = 'QR indisponible'; }
+    el('qrbox').hidden = false;
+  };
+  el('qrclose').onclick = () => el('qrbox').hidden = true;
+  el('msg').onclick = () => { el('msgbox').hidden = false; el('msgtxt').value = ''; setTimeout(() => el('msgtxt').focus(), 100); };
+  el('msgcancel').onclick = () => el('msgbox').hidden = true;
+  el('msgsend').onclick = () => {
+    const txt = el('msgtxt').value.trim(); if (!txt) return;
+    mq.publish(groupe + 'msg', txt, { retain: false }); el('msgbox').hidden = true; toast('✉️ Message envoyé');
+  };
+  el('msgpriv').onclick = () => {
+    const x = vise(); if (!x) return;
+    const txt = prompt('Message privé à ' + x.p.nom + ' :'); if (!txt) return;
+    mq.publish(groupe + 'priv/' + choisi, txt, { retain: false }); toast('🔒 Message privé envoyé à ' + x.p.nom);
+  };
+  el('alerte').onclick = () => {
+    const txt = prompt('Message d\'urgence à envoyer à tous les membres :'); if (!txt) return;
+    mq.publish(groupe + 'alerte', txt, { retain: false }); journaliser('🚨 ALERTE ROUGE : ' + txt); toast('🚨 Alerte envoyée');
+  };
+  const renderJournal = () => { el('journalList').innerHTML = journal.slice().reverse().map(e => `<div>${new Date(e.t).toLocaleTimeString()} — ${String(e.txt).replace(/[<>&]/g, '')}</div>`).join('') || '<i>Aucun événement.</i>'; };
+  el('journal').onclick = () => { renderJournal(); el('journalBox').hidden = false; };
+  el('journalClose').onclick = () => el('journalBox').hidden = true;
+  el('modalFermer').onclick = () => el('modalGenerique').hidden = true;
+  el('journalClear').onclick = () => { journal.length = 0; localStorage.removeItem('journal'); renderJournal(); };
+
+  el('rassemblement').onclick = () => {
+    if (rassemb) { rassemb.remove(); rassemb = null; mq.publish(groupe + 'rassemblement', '', { retain: true }); toast('📍 Rassemblement retiré'); return; }
+    if (!maPos) return toast('Ta position pas encore trouvée.');
+    rassemb = L.circleMarker([maPos.lat, maPos.lng], { radius: 14, color: '#fff', weight: 3, fillColor: '#dc2626', fillOpacity: 1 }).addTo(carte).bindTooltip('Rassemblement', { permanent: true });
+    mq.publish(groupe + 'rassemblement', JSON.stringify({ lat: maPos.lat, lng: maPos.lng, t: Date.now() }), { retain: true });
+    toast('📍 Point de rassemblement publié');
+  };
+  el('vmaxs').onclick = () => {
+    const arr = [...gens].filter(([id, x]) => x.p).map(([id, x]) => ({ nom: x.p.nom, v: Math.round(x.vmax * 3.6), d: Math.round(x.dist) })).sort((a, b) => b.v - a.v);
+    if (!arr.length) return toast('Aucun membre actif');
+    el('modalTitre').textContent = '🚗 Vitesses max';
+    el('modalContenu').textContent = arr.map((e, i) => (i + 1) + '. ' + e.nom + ' — ' + e.v + ' km/h · ' + fm(e.d)).join('\n');
+    el('modalContenu').style.whiteSpace = 'pre-line'; el('modalGenerique').hidden = false;
+  };
+  el('chrono').onclick = () => {
+    if (chronoStart) {
+      clearInterval(chronoTimer); chronoStart = null;
+      if (window.chronoAdminEl) { window.chronoAdminEl.remove(); window.chronoAdminEl = null; }
+      mq.publish(groupe + 'chrono', '', { retain: true });
+      el('chrono').textContent = '⏱️ Chrono'; toast('⏱️ Chrono arrêté'); return;
+    }
+    chronoStart = Date.now();
+    mq.publish(groupe + 'chrono', JSON.stringify({ t: chronoStart }), { retain: true });
+    el('chrono').textContent = '⏹ Stop chrono';
+    gens.forEach(x => { x.arrive = null; });
+    const c = window.chronoAdminEl = document.createElement('div'); c.className = 'chrono'; document.body.appendChild(c);
+    const maj = () => { c.textContent = '⏱️ ' + fmtT(Date.now() - chronoStart); };
+    maj(); chronoTimer = setInterval(maj, 1000); toast('⏱️ Chrono lancé');
+  };
+  el('csv').onclick = () => {
+    let csv = 'nom,lat,lng,t\n';
+    for (const [id, x] of gens) x.histo.forEach(p => { csv += `${String(x.p?.nom || id).replace(/,/g, ' ')},${p.lat},${p.lng},${new Date(p.t).toISOString()}\n`; });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'positions_' + Date.now() + '.csv'; a.click();
+    toast('📤 CSV exporté');
+  };
+  const modal = (titre, lignes) => {
+    el('modalTitre').textContent = titre;
+    el('modalContenu').style.whiteSpace = 'pre-line';
+    el('modalContenu').textContent = lignes.length ? lignes.join('\n') : 'Rien à afficher.';
+    el('modalGenerique').hidden = false;
+  };
+  el('graphe').onclick = () => {
+    const arr = [...gens].filter(([id, x]) => x.p), l = [];
+    for (let i = 0; i < arr.length; i++) for (let j = i + 1; j < arr.length; j++) {
+      const d = carte.distance([arr[i][1].p.lat, arr[i][1].p.lng], [arr[j][1].p.lat, arr[j][1].p.lng]);
+      if (d < 200) l.push(arr[i][1].p.nom + ' ↔ ' + arr[j][1].p.nom + ' — ' + Math.round(d) + ' m');
+    }
+    modal('🕸️ Proximité (< 200 m)', l);
+  };
+  el('connexions').onclick = () => modal('📡 Historique connexions', connexions.slice(-50).reverse().map(c => new Date(c.t).toLocaleTimeString() + ' — ' + c.nom + ' 🟢 connecté'));
+  el('routage').onclick = async () => {
+    if (!maPos) return toast('Ta position pas encore trouvée.');
+    const arr = [...gens].filter(([id, x]) => x.p);
+    if (arr.length < 2) return toast('Au moins 2 membres requis.');
+    const pts = [maPos.lng + ',' + maPos.lat]; arr.forEach(([id, x]) => pts.push(x.p.lng + ',' + x.p.lat)); pts.push(maPos.lng + ',' + maPos.lat);
+    try {
+      const r = await (await fetch('https://router.project-osrm.org/trip/v1/driving/' + pts.join(';') + '?geometries=geojson&overview=full')).json();
+      if (!r.trips?.[0]) return toast('Routage indisponible');
+      const t = r.trips[0]; trajet.setLatLngs(t.geometry.coordinates.map(c => [c[1], c[0]]));
+      el('info').textContent = '🔀 ' + (t.distance / 1000).toFixed(1) + ' km · ' + Math.round(t.duration / 60) + ' min pour ' + arr.length + ' membres';
+    } catch (e) { toast('Routage indisponible'); }
+  };
+  let heatG = null;
+  el('heatmap').onclick = () => {
+    if (heatG) { heatG.remove(); heatG = null; return toast('🎨 Heatmap retirée'); }
+    heatG = L.layerGroup().addTo(carte); let n = 0;
+    for (const [id, x] of gens) x.histo.forEach((p, i) => { if (i % 5) return; L.circle([p.lat, p.lng], { radius: 30, color: '#ef4444', weight: 0, fillOpacity: 0.08 }).addTo(heatG); n++; });
+    toast('🎨 Heatmap : ' + n + ' points');
+  };
+  el('inactif').onclick = () => modal('🕵️ Membres inactifs (> 15 min)', [...gens].filter(([id, x]) => x.p && x.ancre && Date.now() - x.ancre.t > 900000).map(([id, x]) => x.p.nom + ' — immobile ' + Math.round((Date.now() - x.ancre.t) / 60000) + ' min'));
+  el('boussole').onclick = () => {
+    const x = vise(); if (!x) return;
+    if (!maPos) return toast('Ta position pas encore trouvée.');
+    const cap = relevement([maPos.lat, maPos.lng], [x.p.lat, x.p.lng]), b = el('boussoleBox');
+    b.textContent = '🧭 ' + cardinal(cap) + ' · ' + Math.round(cap) + '° · ' + fm(carte.distance([maPos.lat, maPos.lng], [x.p.lat, x.p.lng]));
+    b.hidden = false; setTimeout(() => b.hidden = true, 5000);
+  };
+  el('recentrer').onclick = () => { const x = vise(); if (!x) return; carte.setView([x.p.lat, x.p.lng], 17); toast('🎯 Recentré sur ' + x.p.nom); };
+  el('vocal').onclick = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) return toast('Micro non supporté');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true }), rec = new MediaRecorder(stream), chunks = [];
+      rec.ondataavailable = e => chunks.push(e.data);
+      rec.onstop = () => {
+        const rd = new FileReader();
+        rd.onload = () => { mq.publish(groupe + 'vocal', JSON.stringify({ b64: rd.result.split(',')[1], t: Date.now() }), { retain: false }); toast('🎙️ Vocal envoyé'); };
+        rd.readAsDataURL(new Blob(chunks, { type: 'audio/webm' }));
+        stream.getTracks().forEach(t => t.stop());
+      };
+      rec.start(); setTimeout(() => rec.stop(), 5000); toast('🎙️ Enregistrement 5 s...');
+    } catch (e) { toast('❌ Micro refusé'); }
+  };
+  el('statut').onclick = () => modal('🚦 Statuts', [...gens].filter(([id, x]) => x.p).map(([id, x]) => { const s = Math.round((Date.now() - x.p.t) / 1000); return (s < 10 ? '🟢' : s < 30 ? '🟡' : s < 60 ? '🟠' : '🔴') + ' ' + x.p.nom + ' — ' + s + ' s'; }));
+  el('spark').onclick = () => toast('📊 Vitesse dans la fiche et sur chaque marqueur');
+  el('poursuite').onclick = () => {
+    const x = vise(); if (!x) return;
+    suivi = true; el('suivre').textContent = 'Suivre ✔'; carte.setView([x.p.lat, x.p.lng], 17); toast('🚔 Poursuite : ' + x.p.nom);
+  };
+  el('photoAdmin').onclick = () => el('photoAdminInput').click();
+  el('photoAdminInput').onchange = e => {
+    const f = e.target.files[0]; if (!f) return;
+    compresserImage(f, img => { mq.publish(groupe + 'photoAdmin/' + cfg.g, JSON.stringify({ img, t: Date.now() }), { retain: false }); toast('📸 Photo envoyée aux membres'); });
+    e.target.value = '';
+  };
+  let adminTimer = null;
+  el('posAdmin').onclick = () => {
+    if (adminTimer) { clearInterval(adminTimer); adminTimer = null; mq.publish(groupe + 'admin', '', { retain: true }); el('posAdmin').textContent = '📡 Ma pos → membres'; return toast('📡 Partage de ta position arrêté'); }
+    if (!maPos) return toast('Ta position pas encore trouvée.');
+    const pub = () => { if (maPos) mq.publish(groupe + 'admin', JSON.stringify({ lat: maPos.lat, lng: maPos.lng }), { retain: true }); };
+    pub(); adminTimer = setInterval(pub, 5000); el('posAdmin').textContent = '📡 Partage actif ✔'; toast('📡 Les membres voient ta position');
+  };
+  el('itin').onclick = () => {
+    const o = [];
+    if (rdv) o.push({ nom: '📍 RDV', pos: rdv.getLatLng() });
+    if (rassemb) o.push({ nom: '🚩 Rassemblement', pos: rassemb.getLatLng() });
+    (window.ptsPartages || []).forEach(q => o.push({ nom: '📌 ' + q.n, pos: q }));
+    for (const [id, x] of gens) if (x.p) o.push({ nom: '👤 ' + x.p.nom, pos: { lat: x.p.lat, lng: x.p.lng } });
+    if (!o.length) return toast('Aucune destination disponible.');
+    menuDest(o);
+  };
+  el('fermer').onclick = () => location.reload();
+}
