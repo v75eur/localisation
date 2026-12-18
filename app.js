@@ -401,3 +401,323 @@ async function membre(cfg, mq) {
     el('pause').textContent = 'Pause 15 min'; montrer(false); el('etat').textContent = 'Partage arrêté.';
   };
 }
+
+// ═══ ADMIN ═══
+function admin(cfg, mq) {
+  const gens = window.gensG = new Map(), groupe = 'suivi-groupe/' + cfg.g + '/';
+  const trajet = L.polyline([], { color: '#2563eb', weight: 5 }).addTo(carte);
+  let suivi = false, priv, choisi, guide = false, zone, dehors = false, proj = false, traces = true, prox = true;
+  let rdv = null, attendreRdv = false, rejeu = null, lieux = [], rassemb = null, chronoStart = null, chronoTimer = null;
+  let poly = null, attendrePoly = false, polyPts = [], connexions = [], attente = false;
+  const LIMITE = 120;
+  const RESERVE = ['msg', 'alerte', 'priv', 'rdv', 'admin', 'chrono', 'vocal', 'retirer', 'role', 'points', 'parcours', 'rassemblement', 'dem', 'photo', 'photoAdmin', 'mmsg'];
+  window.getRdv = () => rdv; window.getRass = () => rassemb;
+  window.tracesGardees = [];
+  try { lieux = JSON.parse(localStorage.getItem('lieux') || '[]'); } catch (e) {}
+  try { connexions = JSON.parse(localStorage.getItem('connexions') || '[]'); } catch (e) {}
+  const sauver = () => { try { localStorage.setItem('lieux', JSON.stringify(lieux)); } catch (e) {} };
+  function dessinerLieu(l) {
+    const nom = document.createElement('span'); nom.textContent = l.nom;
+    l.c = L.circle([l.lat, l.lng], { radius: l.r, color: '#0ea5e9', weight: 2, fillOpacity: .1 }).addTo(carte).bindTooltip(nom);
+    l.c.on('click', () => { if (confirm('Supprimer ' + l.nom + ' ?')) { l.c.remove(); lieux = lieux.filter(z => z !== l); sauver(); } });
+  }
+  lieux.forEach(dessinerLieu);
+
+  const abonner = () => ['+', 'photo/+', 'mmsg/+'].forEach(t => mq.subscribe(groupe + t));
+  mq.on('connect', () => { if (priv) abonner(); });
+
+  el('roue').onclick = () => {
+    if (priv) return;
+    el('login').hidden = false; el('mdp').value = '';
+    const f = () => { el('mdp').blur(); el('mdp').focus(); };
+    requestAnimationFrame(f); setTimeout(f, 100); setTimeout(f, 300);
+  };
+  el('annul').onclick = () => { el('login').hidden = true; el('mdp').value = ''; };
+  el('mdp').onkeydown = e => { if (e.key === 'Enter') el('ok').click(); };
+  el('ok').onclick = async () => {
+    const mdp = el('mdp').value; el('mdp').value = ''; el('login').hidden = true;
+    if (!mdp) return;
+    try {
+      const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(mdp), 'PBKDF2', false, ['deriveKey']);
+      const k = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: bin(cfg.sel), iterations: 600000 }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      const d = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bin(cfg.iv) }, k, bin(cfg.cle)));
+      const x = bin(cfg.pub);
+      priv = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', d, x: b64(x.slice(1, 33)), y: b64(x.slice(33)) }, courbe, false, ['deriveKey']);
+      if (cfg.spub && cfg.scle) {
+        const ds = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bin(cfg.siv) }, k, bin(cfg.scle)));
+        const sx = bin(cfg.spub);
+        window.sigPriv = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', d: ds, x: b64(sx.slice(1, 33)), y: b64(sx.slice(33)) }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+      }
+    } catch (e) { return alert('Mot de passe incorrect.'); }
+    el('admin').hidden = el('liste').hidden = false; el('menu').hidden = false;
+    el('membre').hidden = true; document.body.classList.add('admin');
+    try { Notification.requestPermission(); } catch (e) {}
+    carte.invalidateSize(); suivreMoi(); abonner();
+  };
+  el('menu').onclick = () => {
+    const r = document.body.classList.toggle('reduit');
+    el('menu').textContent = r ? '▴ Contrôles' : '▾ Réduire';
+    setTimeout(() => { carte.invalidateSize(); gens.forEach(x => x.trace.redraw()); if (monTrace) monTrace.redraw(); }, 300);
+  };
+
+  function glisser(x, to) {
+    x.from = x.point.getLatLng(); x.to = L.latLng(to); x.t0 = performance.now();
+    if (x.anim) return;
+    x.anim = true;
+    requestAnimationFrame(function f(now) {
+      const kk = Math.min(1, (now - x.t0) / 1500);
+      x.point.setLatLng([x.from.lat + (x.to.lat - x.from.lat) * kk, x.from.lng + (x.to.lng - x.from.lng) * kk]);
+      if (kk < 1) requestAnimationFrame(f); else x.anim = false;
+    });
+  }
+  function projeter(x) {
+    if (x.proj) { x.proj.remove(); x.proj = null; }
+    if (!proj || !x.p || !x.p.vit || x.p.vit < 0.5 || x.p.cap == null) return;
+    x.proj = L.polyline([[x.p.lat, x.p.lng], destination(x.p.lat, x.p.lng, x.p.cap, x.p.vit * 300)], { color: '#7c3aed', weight: 4, dashArray: '6 8' }).addTo(carte);
+  }
+  const retirerGens = (id, x) => {
+    x.point.remove(); x.cercle?.remove(); x.proj?.remove();
+    window.tracesGardees.push(x.trace);
+    gens.delete(id); if (choisi === id) choisi = null;
+  };
+
+  mq.on('message', async (sujet, m) => {
+    if (!priv || !sujet.startsWith(groupe)) return;
+    const parts = sujet.slice(groupe.length).split('/'), nom0 = parts[0], txt = m.toString();
+    if (nom0 === 'photo' && parts[1]) {
+      try {
+        const d = JSON.parse(txt), url = 'data:image/jpeg;base64,' + d.img;
+        sauverPhoto('recu_' + parts[1] + '_' + d.t, url, { id: parts[1], nom: d.nom, t: d.t });
+        toast('📸 Photo reçue de ' + d.nom);
+        el('photoModalImg').src = url; el('photoModalTxt').textContent = '📸 ' + d.nom; el('photoModal').hidden = false;
+        afficherPhotosMarqueurs();
+      } catch (e) {}
+      return;
+    }
+    if (nom0 === 'mmsg' && parts[1]) {
+      try {
+        const u = bin(txt), kk = await cleAES(await publique(u.slice(0, 65)), priv, 'decrypt');
+        const d = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(65, 77) }, kk, u.slice(77))));
+        if (typeof d.txt === 'string') { toast('💬 ' + String(d.nom || 'Membre').slice(0, 30) + ' : ' + d.txt.slice(0, 200), true); journaliser('💬 ' + d.nom + ' : ' + d.txt); }
+      } catch (e) {}
+      return;
+    }
+    if (parts.length !== 1) return;
+    if (RESERVE.includes(nom0)) {
+      if (nom0 === 'rassemblement' && txt && !rassemb) {
+        try { const r = JSON.parse(txt); rassemb = L.circleMarker([r.lat, r.lng], { radius: 14, color: '#fff', weight: 3, fillColor: '#dc2626', fillOpacity: 1 }).addTo(carte).bindTooltip('Rassemblement', { permanent: true }); } catch (e) {}
+      } else if (nom0 === 'rdv' && txt && !rdv) {
+        try { const r = JSON.parse(txt); rdv = L.circleMarker([r.lat, r.lng], { radius: 12, color: '#fff', weight: 3, fillColor: '#f59e0b', fillOpacity: 1 }).addTo(carte).bindTooltip('RDV', { permanent: true }); el('rdv').textContent = 'RDV ✖'; } catch (e) {}
+      } else if (nom0 === 'role') {
+        try { const r = JSON.parse(txt); window.roles = window.roles || {}; window.roles[r.id] = r.role; const x = gens.get(r.id); if (x) { x.role = r.role; afficher(); } } catch (e) {}
+      }
+      return;
+    }
+    const id = nom0;
+    let x = gens.get(id);
+    if (!txt) { if (x) retirerGens(id, x); return afficher(); }
+    let p;
+    try {
+      const u = bin(txt), kk = await cleAES(await publique(u.slice(0, 65)), priv, 'decrypt');
+      p = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(65, 77) }, kk, u.slice(77))));
+    } catch (e) { return; }
+    if (typeof p.lat !== 'number' || typeof p.lng !== 'number') return;
+    const ll = [p.lat, p.lng], nom = String(p.nom).slice(0, 30);
+    x = gens.get(id);
+    if (x && x.p && p.t < x.p.t) return;
+    if (x && x.perdu) {
+      x.perdu = false; x.point.setOpacity(1);
+      x.trace.setStyle({ color: couleur(id), weight: 2, opacity: traces ? 0.7 : 0, dashArray: '2 6' });
+    }
+    if (!x) {
+      const c = couleur(id);
+      x = { point: L.marker(ll, { icon: icone(nom, c) }).addTo(carte), trace: L.polyline([], { color: c, weight: 2, opacity: traces ? 0.7 : 0, dashArray: '2 6' }).addTo(carte), histo: [], nom: document.createElement('b'), dist: 0, vmax: 0, dans: new Set() };
+      x.cercle = L.circle(ll, { radius: 30, color: '#93c5fd', weight: 1, fillOpacity: 0.08 }).addTo(carte);
+      x.nom.textContent = nom;
+      x.point.bindTooltip(x.nom, { permanent: true, direction: 'top', offset: [0, -14] }).on('click', () => { choisi = id; afficher(); });
+      x.role = (window.roles || {})[id] || 'agent';
+      gens.set(id, x);
+    } else glisser(x, ll);
+
+    const acc = p.acc || 0;
+    let accColor;
+    if (acc > 80) { accColor = '🔴'; x.point.setOpacity(0.45); }
+    else if (acc > 50) { accColor = '🟠'; x.point.setOpacity(0.65); }
+    else if (acc > 20) { accColor = '🟡'; x.point.setOpacity(0.9); }
+    else { accColor = '🟢'; x.point.setOpacity(1); }
+    x.accTxt = accColor + ' ±' + Math.round(acc) + ' m';
+
+    if (!x.dejaVu) {
+      x.dejaVu = true;
+      connexions.push({ nom: p.nom, type: 'on', t: Date.now() });
+      try { localStorage.setItem('connexions', JSON.stringify(connexions.slice(-200))); } catch (e) {}
+    }
+    if (p.sos && p.sos !== x.sos && Date.now() - p.sos < 120000) { x.sos = p.sos; toast('🆘 SOS de ' + nom, true); }
+    if (p.bat != null && p.bat < 15 && !x.batAlerte) { x.batAlerte = true; toast('🔋 Batterie faible : ' + nom + ' (' + p.bat + '%)', true); }
+    if (p.bat != null && p.bat >= 20) x.batAlerte = false;
+    const kmh = (p.vit || 0) * 3.6;
+    if (kmh > LIMITE && !x.vite) { x.vite = true; toast('🚗 ' + nom + ' roule à ' + Math.round(kmh) + ' km/h', true); }
+    if (kmh < LIMITE - 10) x.vite = false;
+    if (maPos && prox) {
+      const d = carte.distance([maPos.lat, maPos.lng], ll);
+      if (d <= 100 && !x.proche) { x.proche = true; toast('👋 ' + nom + ' est à ' + Math.round(d) + ' m de toi'); }
+      if (d > 150) x.proche = false;
+    }
+    if (poly && poly.getLatLngs().length) {
+      const ring = poly.getLatLngs()[0];
+      let dedans = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const x1 = ring[i].lat, y1 = ring[i].lng, x2 = ring[j].lat, y2 = ring[j].lng;
+        if (((y1 > ll[1]) !== (y2 > ll[1])) && (ll[0] < (x2 - x1) * (ll[1] - y1) / (y2 - y1) + x1)) dedans = !dedans;
+      }
+      if (dedans && !x.dansPoly) toast('📍 ' + nom + ' est entré dans le polygone');
+      if (!dedans && x.dansPoly === true) toast('🚪 ' + nom + ' est sorti du polygone');
+      x.dansPoly = dedans;
+    }
+    for (const l of lieux) {
+      const dedans = carte.distance([l.lat, l.lng], ll) <= l.r, avait = x.dans.has(l.nom);
+      if (dedans && !avait) { x.dans.add(l.nom); toast('📍 ' + nom + ' est arrivé : ' + l.nom); }
+      if (!dedans && avait) { x.dans.delete(l.nom); toast('🚪 ' + nom + ' a quitté : ' + l.nom); }
+    }
+    if (!x.ancre || carte.distance(x.ancre.ll, ll) > 25) { x.ancre = { ll, t: Date.now() }; x.immo = false; }
+    x.perdu = false;
+
+    if (x.p && Date.now() - x.p.t < 10000 && carte.distance([x.p.lat, x.p.lng], ll) > 500) { if (choisi === id) afficher(); return; }
+    if (kmh > 200) { if (choisi === id) afficher(); return; }
+    const prec = x.histo[x.histo.length - 1];
+    if (prec) x.dist += carte.distance([prec.lat, prec.lng], ll);
+    x.vmax = Math.max(x.vmax, p.vit || 0);
+    if (chronoStart && !x.arrive) {
+      const cible = rdv ? rdv.getLatLng() : (rassemb ? rassemb.getLatLng() : null);
+      if (cible && carte.distance([p.lat, p.lng], [cible.lat, cible.lng]) <= 30) { x.arrive = Date.now() - chronoStart; toast('🏁 ' + nom + ' arrivé en ' + fmtT(x.arrive)); }
+    }
+    x.p = p;
+    const tl = x.trace.getLatLngs(), lp = tl[tl.length - 1];
+    if (!lp || carte.distance(lp, ll) > 10) x.trace.addLatLng(ll);
+    x.cercle.setLatLng(ll).setRadius(p.acc || 30);
+    x.mouv = kmh > 30 ? 'running' : kmh > 2 ? 'moving' : 'stopped';
+    if (x.mouv === 'stopped' && !x.debutArret) x.debutArret = Date.now();
+    if (x.mouv !== 'stopped') x.debutArret = null;
+    if (p.cap != null) { const pin = x.point.getElement()?.querySelector('.pin'); if (pin) pin.style.setProperty('--cap', p.cap + 'deg'); }
+    x.histo.push({ lat: p.lat, lng: p.lng, t: p.t });
+    if (x.histo.length > 5000) x.histo.shift();
+    projeter(x);
+    if (choisi === id) {
+      if (suivi) carte.panTo(ll);
+      if (zone) { const hors = carte.distance(zone.getLatLng(), ll) > 200; if (hors && !dehors) toast('⚠️ ' + nom + ' est sorti de la zone', true); dehors = hors; }
+    }
+    afficher();
+    afficherPhotosMarqueurs();
+  });
+
+  function afficherPhotosMarqueurs() {
+    const ph = chargerPhotos();
+    for (const [id, x] of gens) {
+      const l = Object.values(ph).filter(v => v.meta && v.meta.id === id).sort((a, b) => b.t - a.t)[0];
+      if (!l) continue;
+      x.photo = l;
+      if (x.photoBound) continue;
+      x.photoBound = true;
+      x.point.on('click', () => {
+        if (!x.photo) return;
+        el('photoModalImg').src = x.photo.dataUrl;
+        el('photoModalTxt').textContent = (x.photo.meta.nom || '') + ' · ' + new Date(x.photo.t).toLocaleTimeString();
+        el('photoModal').hidden = false;
+      });
+    }
+  }
+  window.afficherG = () => afficher();
+  function afficher() {
+    if (attente) return;
+    attente = true;
+    requestAnimationFrame(() => { attente = false; dessiner(); });
+  }
+
+  const btnChef = document.createElement('button');
+  btnChef.className = 'act'; btnChef.id = 'roleChef'; btnChef.hidden = true;
+  el('fiche').after(btnChef);
+  const majChef = c => { btnChef.hidden = !(c && c.p); if (c && c.p) btnChef.textContent = c.role === 'chef' ? '⭐ Retirer chef' : '⭐ Nommer chef'; };
+  btnChef.onclick = () => {
+    const c = gens.get(choisi); if (!c || !c.p) return;
+    c.role = c.role === 'chef' ? 'agent' : 'chef';
+    mq.publish(groupe + 'role', JSON.stringify({ id: choisi, role: c.role }), { retain: true });
+    journaliser('👤 ' + c.p.nom + ' → ' + c.role); majChef(c); afficher();
+  };
+
+  function dessiner() {
+    const q = el('cherche').value.toLowerCase();
+    const rows = [...gens].filter(([id, x]) => x.p && String(x.p.nom).toLowerCase().includes(q))
+      .map(([id, x]) => ({ id, x, d: maPos ? carte.distance([maPos.lat, maPos.lng], [x.p.lat, x.p.lng]) : null }));
+    rows.sort((a, b) => (a.d ?? 1e12) - (b.d ?? 1e12));
+    const frag = document.createDocumentFragment();
+    for (const { id, x, d } of rows) {
+      const s = Math.round((Date.now() - x.p.t) / 1000), div = document.createElement('div');
+      let mouvTxt = '';
+      if (x.mouv === 'running') mouvTxt = ' 🏃';
+      else if (x.mouv === 'moving') mouvTxt = ' 🚶';
+      else if (x.mouv === 'stopped' && x.debutArret) { const ar = Math.round((Date.now() - x.debutArret) / 60000); if (ar > 0) mouvTxt = ' 🛑' + ar + 'm'; }
+      const feu = s < 10 ? '🟢' : s < 30 ? '🟡' : s < 60 ? '🟠' : '🔴', kv = (x.p.vit || 0) * 3.6;
+      let txt = (choisi === id ? '✔ ' : '') + (x.role === 'chef' ? '⭐ ' : '') + feu + ' ' + x.p.nom + mouvTxt + ' · ' + s + ' s · ' + (x.accTxt || ('±' + Math.round(x.p.acc) + ' m')) + ' · ' + modeVit(kv) + ' ' + Math.round(kv) + ' km/h';
+      if (x.p.bat != null) txt += ' · 🔋' + x.p.bat + '%';
+      if (d != null) txt += ' · ' + fm(d) + ' ' + cardinal(relevement([maPos.lat, maPos.lng], [x.p.lat, x.p.lng]));
+      if (rdv) { const dr = carte.distance(rdv.getLatLng(), [x.p.lat, x.p.lng]); txt += ' · RDV ' + fm(dr) + (x.p.vit > 0.5 ? ' (~' + Math.max(1, Math.round(dr / x.p.vit / 60)) + ' min)' : ''); }
+      if (x.parc) txt += ' · 🛣️ ' + (x.parc.d > 60 ? '⚠️ hors ' + fm(x.parc.d) : 'reste ' + fm(x.parc.reste));
+      div.className = 'ligne'; div.textContent = txt + (x.arrive ? ' · 🏁 ' + fmtT(x.arrive) : '') + (x.adresse ? ' · 📍 ' + x.adresse : '');
+      div.onclick = () => { choisi = id; carte.setView([x.p.lat, x.p.lng], 17); afficher(); };
+      frag.appendChild(div);
+    }
+    el('liste').replaceChildren(frag);
+    el('total').textContent = gens.size + ' personne(s) en partage';
+    if (maPos) gens.forEach(x => { if (x.p) x.point.getElement()?.querySelector('.pin')?.style.setProperty('--az', relevement([maPos.lat, maPos.lng], [x.p.lat, x.p.lng]) + 'deg'); });
+    const c = gens.get(choisi);
+    el('fiche').textContent = c && c.p ? (() => {
+      const duree = c.histo.length > 1 ? (c.histo[c.histo.length - 1].t - c.histo[0].t) / 1000 : 0;
+      const vmoy = duree > 0 ? (c.dist / duree) * 3.6 : 0;
+      return c.p.nom + ' · alt ' + Math.round(c.p.alt || 0) + ' m · cap ' + (c.p.cap != null ? Math.round(c.p.cap) + '°' : '?')
+        + ' · vmax ' + Math.round(c.vmax * 3.6) + ' km/h · vmoy ' + Math.round(vmoy) + ' km/h · parcouru ' + fm(c.dist)
+        + (duree > 60 ? ' en ' + Math.round(duree / 60) + ' min' : '');
+    })() : '';
+    majChef(c);
+  }
+
+  async function calculer() {
+    const x = gens.get(choisi);
+    if (!guide || !maPos || !x) return;
+    try {
+      const r = await (await fetch(`https://router.project-osrm.org/route/v1/driving/${maPos.lng},${maPos.lat};${x.p.lng},${x.p.lat}?overview=full&geometries=geojson`)).json();
+      const t = r.routes[0]; if (!guide) return;
+      trajet.setLatLngs(t.geometry.coordinates.map(c => [c[1], c[0]]));
+      el('info').textContent = '🛣️ ' + x.p.nom + ' : ' + (t.distance / 1000).toFixed(2) + ' km · ' + Math.round(t.duration / 60) + ' min · ETA ' + new Date(Date.now() + t.duration * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch (e) { el('info').textContent = 'Itinéraire indisponible.'; }
+  }
+  setInterval(() => {
+    if (!priv) return;
+    const now = Date.now();
+    for (const [id, x] of [...gens]) {
+      if (!x.p) continue;
+      const age = now - x.p.t;
+      if (age > 60000 && !x.perdu) { x.perdu = true; x.point.setOpacity(0.4); x.trace.setStyle({ opacity: 0.3, dashArray: '4 6' }); toast('📡 Signal perdu : ' + x.p.nom, true); }
+      if (age > 5 * 60 * 1000) { retirerGens(id, x); continue; }
+      if (x.p.bat != null && x.ancre && now - x.ancre.t > 900000 && x.p.bat < 30 && !x.inactif) { x.inactif = true; toast('🕵️ ' + x.p.nom + ' immobile 15 min + batterie < 30 % — possible problème', true); }
+      if (x.ancre && now - x.ancre.t > 600000 && !x.immo) { x.immo = true; toast('⏸ ' + x.p.nom + ' immobile depuis 10 min'); }
+    }
+    afficher(); calculer();
+  }, 5000);
+  const lastGeo = {};
+  setInterval(async () => {
+    if (!priv) return;
+    for (const [id, x] of gens) {
+      if (!x.p) continue;
+      const cle = x.p.lat.toFixed(3) + ',' + x.p.lng.toFixed(3);
+      if (lastGeo[id] === cle) continue;
+      lastGeo[id] = cle;
+      try {
+        const r = await (await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${x.p.lat}&lon=${x.p.lng}&zoom=18&accept-language=fr`)).json();
+        x.adresse = r.display_name ? r.display_name.split(',').slice(0, 2).join(', ') : '';
+      } catch (e) { x.adresse = ''; }
+    }
+    afficher();
+  }, 20000);
+
+  const vise = () => gens.get(choisi) || (toast('Touche d\'abord un nom.'), null);
+  const arreter = () => { guide = false; trajet.setLatLngs([]); el('info').textContent = ''; el('route').textContent = 'Itinéraire'; };
