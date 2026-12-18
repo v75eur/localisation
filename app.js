@@ -145,3 +145,259 @@ setInterval(() => {
     localStorage.setItem('mespas', JSON.stringify(cur.length > 1 ? saved.concat([cur]) : saved));
   } catch (e) {}
 }, 10000);
+
+// ═══ DÉMARRAGE ═══
+(async () => {
+  const cfg = await (await fetch('config.json', { cache: 'no-store' })).json();
+  window.cfgG = cfg;
+  const mq = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', { keepalive: 20, reconnectPeriod: 2000 });
+  window.mqG = mq;
+  securiser(cfg, mq);
+  try { await membre(cfg, mq); } catch (e) { console.error('membre', e); }
+  admin(cfg, mq);
+  outils(cfg, mq);
+  affichages();
+})();
+
+// ═══ ORDRES ADMIN SIGNÉS (ECDSA) ═══
+function securiser(cfg, mq) {
+  const P = 'suivi-groupe/' + cfg.g + '/';
+  const ALG = { name: 'ECDSA', namedCurve: 'P-256' }, HASH = { name: 'ECDSA', hash: 'SHA-256' };
+  const LISTE = ['alerte', 'msg', 'rassemblement', 'chrono', 'vocal', 'rdv', 'admin', 'role', 'retirer', 'points', 'parcours'];
+  const signe = s => LISTE.includes(s) || s.startsWith('priv/') || s.startsWith('photoAdmin/');
+  const retenu = s => ['rassemblement', 'chrono', 'rdv', 'role', 'points', 'parcours', 'admin'].includes(s);
+  const enc = new TextEncoder();
+  const vk = cfg.spub ? crypto.subtle.importKey('raw', bin(cfg.spub), ALG, false, ['verify']) : null;
+  const pub0 = mq.publish.bind(mq), on0 = mq.on.bind(mq);
+  mq.publish = (topic, msg, opts, cb) => {
+    const s = topic.startsWith(P) ? topic.slice(P.length) : '';
+    if (!s || !signe(s) || !cfg.spub) return pub0(topic, msg, opts, cb);
+    (async () => {
+      if (!window.sigPriv) return toast('❌ Ordre non signé, reconnecte-toi en admin', true);
+      const t = Date.now(), m = String(msg);
+      const sig = b64(new Uint8Array(await crypto.subtle.sign(HASH, window.sigPriv, enc.encode(s + '|' + t + '|' + m))));
+      pub0(topic, JSON.stringify({ m, t, s: sig }), opts, cb);
+    })().catch(() => toast('❌ Signature impossible', true));
+  };
+  mq.on = (ev, fn) => ev !== 'message' ? on0(ev, fn) : on0(ev, async (topic, payload, ...r) => {
+    const s = topic.startsWith(P) ? topic.slice(P.length) : '';
+    if (!s || !signe(s) || !vk) return fn(topic, payload, ...r);
+    try {
+      const raw = payload.toString();
+      if (!raw) return fn(topic, payload, ...r);
+      const e = JSON.parse(raw);
+      if (typeof e.m !== 'string' || typeof e.t !== 'number') return;
+      if (!retenu(s) && Math.abs(Date.now() - e.t) > 1800000) { toast('⚠️ Message ignoré : heure du téléphone décalée de ' + Math.round((Date.now() - e.t) / 60000) + ' min', true); return; }
+      if (!(await crypto.subtle.verify(HASH, await vk, bin(e.s), enc.encode(s + '|' + e.t + '|' + e.m)))) { toast('⚠️ Message ignoré : signature invalide (admin pas reconnecté ou ancienne version)', true); return; }
+      return fn(topic, { toString: () => e.m }, ...r);
+    } catch (x) {}
+  });
+}
+
+// ═══ MEMBRE ═══
+async function membre(cfg, mq) {
+  const eph = await crypto.subtle.generateKey(courbe, false, ['deriveKey']);
+  const ephPub = new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey));
+  const k = await cleAES(await publique(bin(cfg.pub)), eph.privateKey, 'encrypt');
+  let moi; try { moi = localStorage.getItem('moi'); el('nom').value = localStorage.getItem('nom') || ''; } catch (e) {}
+  moi = moi || b64(crypto.getRandomValues(new Uint8Array(12)));
+  try { localStorage.setItem('moi', moi); } catch (e) {}
+  const G = 'suivi-groupe/' + cfg.g + '/', sujet = G + moi;
+  window.MC = { k, ephPub, moi, sujet };
+  let actif = false, pausee = false, minuteur, tp, ecran, sos, bat = null;
+  try { navigator.getBattery().then(b => { bat = Math.round(b.level * 100); b.onlevelchange = () => bat = Math.round(b.level * 100); }); } catch (e) {}
+  const garder = async () => { try { ecran = await navigator.wakeLock.request('screen'); } catch (e) {} };
+  document.addEventListener('visibilitychange', () => { if (actif && !document.hidden) garder(); });
+
+  const abo = () => ['msg', 'priv/' + moi, 'alerte', 'vocal', 'chrono', 'rassemblement', 'rdv', 'admin', 'retirer', 'photoAdmin/' + cfg.g].forEach(t => mq.subscribe(G + t));
+  mq.on('connect', abo); if (mq.connected) abo();
+
+  const dest = window.destM = {}, mk = {};
+  const poser = (cle, pos, nom, coul) => {
+    if (mk[cle]) { mk[cle].remove(); mk[cle] = null; }
+    dest[cle] = pos || null; if (!pos) return;
+    mk[cle] = L.circleMarker([pos.lat, pos.lng], { radius: 12, color: '#fff', weight: 3, fillColor: coul, fillOpacity: 1 }).addTo(carte).bindTooltip(nom, { permanent: true });
+  };
+  let chronoEl = null, chronoI = null, dernM = null;
+  mq.on('message', (suj, m) => {
+    if (estAdmin() || !suj.startsWith(G)) return;
+    const s = suj.slice(G.length), txt = m.toString();
+    if (s === 'retirer') { if (txt === moi && actif) { toast('🚫 Retiré par l’admin', true); el('stop').click(); } return; }
+    if (s === 'alerte') {
+      el('alerteTxt').textContent = txt || 'Ordre reçu'; el('alerteBox').hidden = false;
+      navigator.vibrate?.([800, 200, 800, 200, 800]);
+      try {
+        const ctx = ac || new AudioContext();
+        for (let i = 0; i < 3; i++) { const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); g.gain.value = .15; o.frequency.value = 1400; o.start(ctx.currentTime + i * 0.4); o.stop(ctx.currentTime + i * 0.4 + 0.3); }
+      } catch (e) {}
+      return;
+    }
+    if (s === 'msg' || s === 'priv/' + moi) {
+      if (!txt) return;
+      const d = document.createElement('div'); d.className = 'toast'; d.textContent = (s === 'msg' ? '✉️ ' : '🔒 ') + txt;
+      el('toasts').appendChild(d); setTimeout(() => d.remove(), 10000);
+      navigator.vibrate?.([300, 100, 300, 100, 300]); return;
+    }
+    if (s === 'vocal') {
+      try { const a = new Audio('data:audio/webm;base64,' + JSON.parse(txt).b64); a.play().catch(() => toast('🎙️ Vocal reçu (touche pour jouer)')); toast('🎙️ Message vocal de l’admin'); } catch (e) {}
+      return;
+    }
+    if (s === 'chrono') {
+      clearInterval(chronoI); if (chronoEl) { chronoEl.remove(); chronoEl = null; }
+      if (!txt) return;
+      try {
+        const t0 = JSON.parse(txt).t;
+        chronoEl = document.createElement('div'); chronoEl.className = 'chrono'; document.body.appendChild(chronoEl);
+        const maj = () => { chronoEl.textContent = '⏱️ ' + fmtT(Date.now() - t0); };
+        maj(); chronoI = setInterval(maj, 1000);
+      } catch (e) {}
+      return;
+    }
+    if (s === 'photoAdmin/' + cfg.g) {
+      try { el('photoModalImg').src = 'data:image/jpeg;base64,' + JSON.parse(txt).img; el('photoModalTxt').textContent = '📸 Photo de l’admin'; el('photoModal').hidden = false; toast('📸 Photo reçue de l’admin'); } catch (e) {}
+      return;
+    }
+    if (s === 'rassemblement' || s === 'rdv' || s === 'admin') {
+      let r = null;
+      try { if (txt) r = JSON.parse(txt); } catch (e) { return; }
+      if (r && typeof r.lat !== 'number') return;
+      if (s === 'rassemblement') { poser('rass', r, 'Rassemblement', '#dc2626'); if (r) toast('📍 Point de rassemblement' + (maPos ? ' : ' + fm(carte.distance([maPos.lat, maPos.lng], [r.lat, r.lng])) : '')); }
+      else if (s === 'rdv') { poser('rdv', r, 'RDV', '#f59e0b'); if (r) toast('📍 RDV placé par l’admin'); }
+      else poser('admin', r, 'Admin', '#7c3aed');
+    }
+  });
+  el('alerteOk').onclick = () => { el('alerteBox').hidden = true; };
+  el('photoModalClose').onclick = () => el('photoModal').hidden = true;
+
+  const montrer = v => {
+    el('go').hidden = el('nom').hidden = el('tel').hidden = v;
+    ['stop', 'sos', 'pause', 'recaler', 'photoBtn', 'danger', 'gpsQualite', 'silence', 'itinM'].forEach(i => el(i).hidden = !v);
+    el('demande').hidden = v;
+  };
+  montrer(false);
+
+  // ---- Envoi : précision ≤ 50 m puis filtre de Kalman ----
+  async function envoyer() {
+    if (!actif) return;
+    if (pausee) { el('etat').textContent = '⏸ En pause.'; return; }
+    if (!maPos || !mq.connected) {
+      if (maPos) {
+        try {
+          const iv0 = crypto.getRandomValues(new Uint8Array(12));
+          const c0 = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv0 }, k, new TextEncoder().encode(JSON.stringify({ ...maPos, nom: el('nom').value.trim(), t: Date.now(), sos, bat }))));
+          const q = JSON.parse(localStorage.getItem('q_' + cfg.g) || '[]');
+          q.push([sujet, b64(new Uint8Array([...ephPub, ...iv0, ...c0]))]);
+          localStorage.setItem('q_' + cfg.g, JSON.stringify(q.slice(-100)));
+        } catch (e) {}
+      }
+      return;
+    }
+    if (maPos.acc > 50) { el('etat').textContent = '🔍 Recherche GPS précis (±' + Math.round(maPos.acc) + ' m) — sors à l\'extérieur'; return; }
+    const accM = Math.max(maPos.acc, 3), tNow = Date.now();
+    let kf = window.kf;
+    if (!kf || tNow - kf.t > 120000) {
+      kf = window.kf = { lat: maPos.lat, lng: maPos.lng, v: accM * accM, t: tNow, ts: window.dernierOK && window.dernierOK.ts };
+    } else {
+      const q = window.mouvConfirme ? 4 : 0.3, dt = (tNow - kf.t) / 1000;
+      kf.v += dt * q * q; kf.t = tNow;
+      if (!window.dernierOK || kf.ts !== window.dernierOK.ts) {
+        const K = kf.v / (kf.v + accM * accM);
+        kf.lat += K * (maPos.lat - kf.lat); kf.lng += K * (maPos.lng - kf.lng);
+        kf.v = (1 - K) * kf.v; kf.ts = window.dernierOK && window.dernierOK.ts;
+      }
+    }
+    const lisse = { lat: kf.lat, lng: kf.lng, acc: Math.max(3, Math.min(maPos.acc, Math.sqrt(kf.v))), vit: maPos.vit, cap: maPos.cap, alt: maPos.alt };
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify({ ...lisse, nom: el('nom').value.trim(), t: Date.now(), sos, bat }))));
+    if (!actif || pausee) return;
+    mq.publish(sujet, b64(new Uint8Array([...ephPub, ...iv, ...c])), { retain: true });
+    try {
+      const q = JSON.parse(localStorage.getItem('q_' + cfg.g) || '[]');
+      if (q.length) { q.forEach(([s2, pl]) => mq.publish(s2, pl, { retain: true })); localStorage.removeItem('q_' + cfg.g); }
+    } catch (e) {}
+    el('etat').textContent = '🟢 Partage actif · ±' + Math.round(maPos.acc) + ' m';
+  }
+  try { el('tel').value = localStorage.getItem('tel') || ''; } catch (e) {}
+  el('recaler').onclick = () => {
+    if (!actif) return toast('Active d\'abord le partage.');
+    el('etat').textContent = '🎯 Recalage GPS...';
+    navigator.geolocation.getCurrentPosition(p => {
+      maPos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, vit: p.coords.speed, cap: p.coords.heading, alt: p.coords.altitude };
+      envoyer(); el('etat').textContent = '🎯 GPS recalé · ±' + Math.round(maPos.acc) + ' m';
+    }, () => el('etat').textContent = '❌ Recalage impossible (GPS activé ?)', { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+  };
+  let taps = 0, tapT;
+  el('etat').onclick = () => {
+    taps++; clearTimeout(tapT); tapT = setTimeout(() => { taps = 0; }, 800);
+    if (taps >= 3) { taps = 0; sos = Date.now(); pausee = false; envoyer(); toast('🆘 SOS discret envoyé', true); }
+  };
+  el('go').onclick = () => {
+    const nom = el('nom').value.trim();
+    if (!nom) return alert('Écris ton nom.');
+    try { localStorage.setItem('nom', nom); } catch (e) {}
+    actif = true; montrer(true); el('etat').textContent = 'Recherche du GPS...';
+    garder(); suivreMoi();
+    const boucle = () => { if (!actif) return; envoyer(); minuteur = setTimeout(boucle, window.mouvConfirme ? 3000 : 6000); };
+    boucle();
+  };
+  el('demande').onclick = () => {
+    const nom = el('nom').value.trim();
+    if (!nom) return alert('Écris ton nom.');
+    mq.publish(G + 'dem', JSON.stringify({ nom, t: Date.now() }), { retain: false });
+    toast('Demande envoyée à l\'admin');
+  };
+  el('pause').onclick = () => {
+    if (pausee) { clearTimeout(tp); pausee = false; el('pause').textContent = 'Pause 15 min'; return; }
+    pausee = true; mq.publish(sujet, '', { retain: true }); el('pause').textContent = 'Reprendre';
+    el('etat').textContent = '⏸ En pause.';
+    tp = setTimeout(() => { pausee = false; el('pause').textContent = 'Pause 15 min'; }, 900000);
+  };
+  el('sos').onclick = () => {
+    sos = Date.now(); pausee = false; envoyer();
+    const tel = (el('tel')?.value || '').trim();
+    try { localStorage.setItem('tel', tel); } catch (e) {}
+    if (tel && maPos) location.href = 'sms:' + encodeURIComponent(tel) + '?body=' + encodeURIComponent('SOS ' + (el('nom').value.trim() || '') + ' https://maps.google.com/?q=' + maPos.lat + ',' + maPos.lng);
+    else alert('SOS envoyé. En danger, appelle aussi le 117.');
+  };
+  el('photoBtn').onclick = () => el('photoInput').click();
+  el('photoInput').onchange = e => {
+    const f = e.target.files[0]; if (!f) return;
+    if (!mq.connected) { toast('Pas de connexion', true); return; }
+    compresserImage(f, img => { mq.publish(G + 'photo/' + moi, JSON.stringify({ img, nom: el('nom').value.trim(), t: Date.now() }), { retain: false }); toast('📸 Photo envoyée'); });
+    e.target.value = '';
+  };
+  el('danger').onclick = () => {
+    sos = Date.now(); pausee = false; envoyer();
+    el('danger').textContent = '✔ Envoyé'; setTimeout(() => el('danger').textContent = '🆘 Discret', 2000);
+  };
+  el('silence').onclick = () => { window.silence = !window.silence; el('silence').textContent = window.silence ? '🔔 Réactiver sons' : '🔇 Silence'; };
+  el('gpsQualite').onclick = () => {
+    if (!maPos) return toast('GPS pas encore trouvé.');
+    const a = Math.round(maPos.acc);
+    toast('📶 ±' + a + ' m · ' + (a <= 10 ? 'excellent' : a <= 20 ? 'bon' : a <= 40 ? 'moyen' : 'faible, sors à l’extérieur'));
+  };
+  el('dernierePos').onclick = () => {
+    try {
+      const d = JSON.parse(localStorage.getItem('dernierePos') || 'null');
+      if (!d) return toast('Aucune position enregistrée.');
+      if (dernM) dernM.remove();
+      dernM = L.circleMarker([d.lat, d.lng], { radius: 8, color: '#fff', weight: 2, fillColor: '#7c3aed', fillOpacity: 1 }).addTo(carte).bindTooltip('Dernière pos');
+      carte.setView([d.lat, d.lng], 17); toast('📍 Dernière position : ' + new Date(d.t).toLocaleTimeString());
+    } catch (e) {}
+  };
+  el('itinM').onclick = () => {
+    const o = [];
+    if (dest.rdv) o.push({ nom: '📍 RDV', pos: dest.rdv });
+    if (dest.rass) o.push({ nom: '🚩 Rassemblement', pos: dest.rass });
+    if (dest.admin) o.push({ nom: '🛡️ Admin', pos: dest.admin });
+    (window.ptsPartages || []).forEach(q => o.push({ nom: '📌 ' + q.n, pos: q }));
+    if (!o.length) return toast('Aucune destination : l’admin n’a pas placé de RDV ni partagé sa position.');
+    menuDest(o);
+  };
+  el('stop').onclick = () => {
+    actif = false; pausee = false; clearTimeout(minuteur); clearTimeout(tp); ecran?.release();
+    mq.publish(sujet, '', { retain: true });
+    if (el('admin').hidden && veille !== undefined) { navigator.geolocation.clearWatch(veille); veille = undefined; maPos = null; }
+    el('pause').textContent = 'Pause 15 min'; montrer(false); el('etat').textContent = 'Partage arrêté.';
+  };
+}
