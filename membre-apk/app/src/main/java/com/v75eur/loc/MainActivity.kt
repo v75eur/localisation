@@ -5,7 +5,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.util.Base64
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,10 +24,12 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -34,6 +39,7 @@ class MainActivity : Activity() {
     private lateinit var perms: TextView
     private lateinit var bStart: Button
     private lateinit var bVue: Button
+    private lateinit var bMsgs: Button
     private lateinit var ctrl: ScrollView
     private lateinit var web: WebView
     private var pret = false
@@ -114,6 +120,10 @@ class MainActivity : Activity() {
             if (TrackService.running) arreter() else demarrer()
         }
         bouton(col, "🆘 SOS", "#dc2626") { sos() }
+        bMsgs = bouton(col, "✉️ Messages", "#0f766e") { voirMessages() }
+        bouton(col, "✍️ Écrire à l'admin", "#0f766e") { ecrire() }
+        bouton(col, "📸 Envoyer une photo", "#0f766e") { choisirPhoto() }
+        bouton(col, "🖼 Dernière photo de l'admin", "#0f766e") { voirPhoto(false) }
         etat = texte(col, "", 16f)
         texte(col, "Une notification permanente reste affichée tant que ta position est partagée. Elle continue écran éteint.", 12f)
 
@@ -199,6 +209,88 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun voirMessages() {
+        val t = Boite.texte(this)
+        AlertDialog.Builder(this)
+            .setTitle("✉️ Messages")
+            .setMessage(if (t.isEmpty()) "Aucun message pour le moment." else t)
+            .setPositiveButton("Fermer", null)
+            .setNeutralButton("Effacer") { _, _ -> Boite.effacer(this) }
+            .show()
+    }
+
+    private fun ecrire() {
+        if (!TrackService.running) { toast("Démarre d'abord le partage."); return }
+        val e = EditText(this)
+        e.filters = arrayOf(InputFilter.LengthFilter(200))
+        AlertDialog.Builder(this)
+            .setTitle("Message à l'admin")
+            .setView(e)
+            .setPositiveButton("Envoyer") { _, _ ->
+                val t = e.text.toString().trim()
+                if (t.isNotEmpty()) { Etat.msgSortants.add(t); toast("Envoi en cours...") }
+            }
+            .setNegativeButton("Annuler", null)
+            .show()
+    }
+
+    private fun choisirPhoto() {
+        if (!TrackService.running) { toast("Démarre d'abord le partage."); return }
+        val i = Intent(Intent.ACTION_GET_CONTENT)
+        i.type = "image/*"
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        try {
+            startActivityForResult(Intent.createChooser(i, "Choisir une photo"), 77)
+        } catch (e: Exception) {
+            toast("Aucune appli photo trouvée")
+        }
+    }
+
+    override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+        super.onActivityResult(rc, res, data)
+        if (rc != 77 || res != RESULT_OK) return
+        val u = data?.data ?: return
+        Thread {
+            try {
+                val o = BitmapFactory.Options()
+                o.inJustDecodeBounds = true
+                contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o) }
+                var ech = 1
+                while (o.outWidth / ech > 1000 || o.outHeight / ech > 1000) ech *= 2
+                val o2 = BitmapFactory.Options()
+                o2.inSampleSize = ech
+                val bm = contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o2) }
+                if (bm != null) {
+                    val r = minOf(320f / bm.width, 320f / bm.height, 1f)
+                    val pt = Bitmap.createScaledBitmap(bm, maxOf(1, (bm.width * r).toInt()), maxOf(1, (bm.height * r).toInt()), true)
+                    val bo = ByteArrayOutputStream()
+                    pt.compress(Bitmap.CompressFormat.JPEG, 45, bo)
+                    Etat.photosSortantes.add(Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP))
+                    runOnUiThread { toast("📸 Photo en cours d'envoi...") }
+                } else {
+                    runOnUiThread { toast("Photo illisible") }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Photo impossible : " + e.message) }
+            }
+        }.start()
+    }
+
+    private fun voirPhoto(auto: Boolean) {
+        val f = Boite.fichierPhoto(this)
+        if (!f.exists()) { if (!auto) toast("Aucune photo reçue."); return }
+        val bm = BitmapFactory.decodeFile(f.absolutePath)
+        if (bm == null) { if (!auto) toast("Photo illisible."); return }
+        val iv = ImageView(this)
+        iv.setImageBitmap(bm)
+        iv.adjustViewBounds = true
+        AlertDialog.Builder(this)
+            .setTitle("📸 Photo de l'admin")
+            .setView(iv)
+            .setPositiveButton("Fermer", null)
+            .show()
+    }
+
     private fun maj() {
         val fine = ok(Manifest.permission.ACCESS_FINE_LOCATION)
         val bg = Build.VERSION.SDK_INT < 29 || ok(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
@@ -207,7 +299,7 @@ class MainActivity : Activity() {
         fun c(v: Boolean) = if (v) "✅" else "❌"
         perms.text = c(fine) + " Position\n" + c(bg) + " Position tout le temps\n" + c(notif) + " Notifications\n" + c(batt) + " Batterie sans restriction"
         bStart.text = if (TrackService.running) "⏹ Arrêter le partage" else "▶ Démarrer le partage"
-        etat.text = (if (TrackService.running) Prefs.statut(this) else "Partage arrêté.") + "\n⚙️ " + Reglages.resume(this)
+        etat.text = (if (TrackService.running) Prefs.statut(this) else "Partage arrêté.") + "\n⚙️ " + Reglages.resume(this) + "\n📥 ordres reçus " + Etat.recus + " · rejetés " + Etat.rejetes
 
         if (pret && web.visibility == View.VISIBLE) {
             if (Etat.aPos) web.evaluateJavascript("try{maj(" + Etat.lat + "," + Etat.lng + "," + Etat.acc + "," + Etat.kmh + ")}catch(e){}", null)
@@ -215,6 +307,11 @@ class MainActivity : Activity() {
             for ((k, v) in Etat.dest) jo.put(k, JSONArray().put(v[0]).put(v[1]))
             web.evaluateJavascript("try{dests(" + jo.toString() + ")}catch(e){}", null)
         }
+
+        bMsgs.text = "✉️ Messages (" + Boite.nombre(this) + ")"
+        val nv = Etat.nouveau
+        if (nv != null) { Etat.nouveau = null; toast(nv) }
+        if (Etat.photoNouvelle) { Etat.photoNouvelle = false; voirPhoto(true) }
 
         val a = Etat.alerte
         if (a != null && !dialogue) {

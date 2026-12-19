@@ -184,9 +184,10 @@ class TrackService : Service(), LocationListener {
             val j = JSONObject(String(payload, Charsets.UTF_8))
             val txt = j.getString("m")
             val t = j.getLong("t")
-            if (!Verif.ok(c.spub, s + "|" + t + "|" + txt, j.getString("s"))) return
+            if (!Verif.ok(c.spub, s + "|" + t + "|" + txt, j.getString("s"))) { Etat.rejetes++; return }
             if (!retenu(s) && abs(System.currentTimeMillis() - t) > 1800000L) return
             m = txt
+            Etat.recus++
         } catch (e: Exception) {
             return
         }
@@ -196,10 +197,21 @@ class TrackService : Service(), LocationListener {
             s == "reglages/" + moi -> Reglages.setI(this, if (m.isEmpty()) "{}" else m)
             s == "alerte" -> {
                 Etat.alerte = m
+                Boite.ajouter(this, "🚨 ALERTE : " + m)
                 notifier("🚨 ORDRE D'URGENCE", m, 2)
             }
-            s == "msg" -> notifier("✉️ Message de l'admin", m, 3)
-            s == "priv/" + moi -> notifier("🔒 Message privé", m, 4)
+            s == "msg" -> { Boite.ajouter(this, "✉️ Admin : " + m); notifier("✉️ Message de l'admin", m, 3) }
+            s == "priv/" + moi -> { Boite.ajouter(this, "🔒 Privé : " + m); notifier("🔒 Message privé", m, 4) }
+            s == "photoAdmin/" + c.g -> {
+                try {
+                    val o = JSONObject(m)
+                    if (Boite.sauverPhoto(this, o.getString("img"))) {
+                        Boite.ajouter(this, "📸 Photo de l'admin reçue")
+                        notifier("📸 Photo de l'admin", "Ouvre l'appli pour la voir", 5)
+                    }
+                } catch (e: Exception) {
+                }
+            }
             s == "retirer" -> if (m == moi) arreter()
             s == "rdv" || s == "rassemblement" || s == "admin" -> {
                 try {
@@ -268,11 +280,41 @@ class TrackService : Service(), LocationListener {
         if (mqtt.vivant && !mqtt.abonne) {
             val moi = Prefs.moi(this)
             val pre = prefixe(c)
-            mqtt.abonner(listOf("reglages", "reglages/" + moi, "alerte", "msg", "priv/" + moi, "retirer", "rdv", "rassemblement", "admin").map { pre + it })
+            mqtt.abonner(listOf("reglages", "reglages/" + moi, "alerte", "msg", "priv/" + moi, "retirer", "rdv", "rassemblement", "admin", "photoAdmin/" + c.g).map { pre + it })
         }
         if (mqtt.vivant && now - lastPing > 20000L) {
             mqtt.ping()
             lastPing = now
+        }
+
+        // 3b. Messages et photos à envoyer à l'admin
+        if (mqtt.vivant) {
+            while (true) {
+                val tx = Etat.msgSortants.poll() ?: break
+                val jm = JSONObject()
+                jm.put("nom", Prefs.nom(this))
+                jm.put("txt", tx)
+                jm.put("t", now)
+                if (mqtt.publier(prefixe(c) + "mmsg/" + Prefs.moi(this), ch.chiffrer(jm.toString()).toByteArray(), false)) {
+                    Boite.ajouter(this, "➡️ Moi : " + tx)
+                } else {
+                    Etat.msgSortants.add(tx)
+                    break
+                }
+            }
+            while (true) {
+                val ph = Etat.photosSortantes.poll() ?: break
+                val jp = JSONObject()
+                jp.put("img", ph)
+                jp.put("nom", Prefs.nom(this))
+                jp.put("t", now)
+                if (mqtt.publier(prefixe(c) + "photo/" + Prefs.moi(this), jp.toString().toByteArray(), false)) {
+                    Boite.ajouter(this, "📸 Photo envoyée à l'admin")
+                } else {
+                    Etat.photosSortantes.add(ph)
+                    break
+                }
+            }
         }
 
         // 4. Envoi (intervalles réglables)
