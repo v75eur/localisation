@@ -14,19 +14,30 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputFilter
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : Activity() {
     private lateinit var nom: EditText
     private lateinit var etat: TextView
     private lateinit var perms: TextView
     private lateinit var bStart: Button
+    private lateinit var bVue: Button
+    private lateinit var ctrl: ScrollView
+    private lateinit var web: WebView
+    private var pret = false
+    private var dialogue = false
     private val h = Handler(Looper.getMainLooper())
     private val boucle = object : Runnable {
         override fun run() {
@@ -60,14 +71,30 @@ class MainActivity : Activity() {
         return t
     }
 
+    private fun afficherVue(carte: Boolean) {
+        web.visibility = if (carte) View.VISIBLE else View.GONE
+        ctrl.visibility = if (carte) View.GONE else View.VISIBLE
+        bVue.text = if (carte) "⚙️ Contrôles" else "🗺 Carte"
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val sv = ScrollView(this)
+        val d = resources.displayMetrics.density
+        val racine = LinearLayout(this)
+        racine.orientation = LinearLayout.VERTICAL
+        racine.setPadding(0, (24 * d).toInt(), 0, 0)
+
+        bVue = Button(this)
+        bVue.setOnClickListener { afficherVue(web.visibility != View.VISIBLE) }
+        racine.addView(bVue, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val fl = FrameLayout(this)
+        ctrl = ScrollView(this)
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        col.setPadding(pad, pad * 2, pad, pad)
-        sv.addView(col)
+        val pad = (16 * d).toInt()
+        col.setPadding(pad, pad, pad, pad)
+        ctrl.addView(col)
 
         texte(col, "📍 Localisation — membre", 22f)
         texte(col, "Ton nom (vu par l'administrateur) :", 14f)
@@ -89,7 +116,19 @@ class MainActivity : Activity() {
         bouton(col, "🆘 SOS", "#dc2626") { sos() }
         etat = texte(col, "", 16f)
         texte(col, "Une notification permanente reste affichée tant que ta position est partagée. Elle continue écran éteint.", 12f)
-        setContentView(sv)
+
+        web = WebView(this)
+        web.settings.javaScriptEnabled = true
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView?, u: String?) { pret = true }
+        }
+        web.loadUrl("file:///android_asset/carte.html")
+
+        fl.addView(ctrl, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        fl.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        racine.addView(fl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(racine)
+        afficherVue(Prefs.actif(this))
     }
 
     override fun onResume() {
@@ -133,8 +172,8 @@ class MainActivity : Activity() {
 
     private fun demarrer() {
         val n = nom.text.toString().trim()
-        if (n.isEmpty()) { toast("Écris ton nom."); return }
-        if (!ok(Manifest.permission.ACCESS_FINE_LOCATION)) { toast("Autorise d'abord la position (étape 1)."); return }
+        if (n.isEmpty()) { toast("Écris ton nom."); afficherVue(false); return }
+        if (!ok(Manifest.permission.ACCESS_FINE_LOCATION)) { toast("Autorise d'abord la position (étape 1)."); afficherVue(false); return }
         Prefs.setNom(this, n)
         val i = Intent(this, TrackService::class.java)
         try {
@@ -168,6 +207,24 @@ class MainActivity : Activity() {
         fun c(v: Boolean) = if (v) "✅" else "❌"
         perms.text = c(fine) + " Position\n" + c(bg) + " Position tout le temps\n" + c(notif) + " Notifications\n" + c(batt) + " Batterie sans restriction"
         bStart.text = if (TrackService.running) "⏹ Arrêter le partage" else "▶ Démarrer le partage"
-        etat.text = if (TrackService.running) Prefs.statut(this) else "Partage arrêté."
+        etat.text = (if (TrackService.running) Prefs.statut(this) else "Partage arrêté.") + "\n⚙️ " + Reglages.resume(this)
+
+        if (pret && web.visibility == View.VISIBLE) {
+            if (Etat.aPos) web.evaluateJavascript("try{maj(" + Etat.lat + "," + Etat.lng + "," + Etat.acc + "," + Etat.kmh + ")}catch(e){}", null)
+            val jo = JSONObject()
+            for ((k, v) in Etat.dest) jo.put(k, JSONArray().put(v[0]).put(v[1]))
+            web.evaluateJavascript("try{dests(" + jo.toString() + ")}catch(e){}", null)
+        }
+
+        val a = Etat.alerte
+        if (a != null && !dialogue) {
+            dialogue = true
+            AlertDialog.Builder(this)
+                .setTitle("🚨 ORDRE D'URGENCE")
+                .setMessage(a)
+                .setCancelable(false)
+                .setPositiveButton("J'ai compris") { _, _ -> Etat.alerte = null; dialogue = false }
+                .show()
+        }
     }
 }
