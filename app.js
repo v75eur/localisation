@@ -1641,3 +1641,158 @@ function reglagesUI(cfg, mq) {
     }
   }, 2000);
 })();
+
+
+// ═══ LOT2 : arrêts, reconstitution, anomalies, interception, réponse ═══
+(function () {
+  const lay = L.layerGroup().addTo(carte);
+  const fermer = () => { el('modalGenerique').hidden = true; };
+  const hm = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const dur = ms => { const m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0'); };
+  function modal(titre) { el('modalTitre').textContent = titre; const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = ''; return c; }
+  function ligne(c, txt) { const d = document.createElement('div'); d.style.cssText = 'padding:6px 0;border-top:1px solid #ddd'; d.textContent = txt; c.appendChild(d); return d; }
+  const membres = () => [...(window.gensG || [])].filter(([id, x]) => x.p && x.histo && x.histo.length > 1);
+
+  function arrets(h) {
+    const out = []; let i = 0;
+    while (i < h.length) {
+      let j = i;
+      while (j + 1 < h.length && carte.distance([h[i].lat, h[i].lng], [h[j + 1].lat, h[j + 1].lng]) <= 30) j++;
+      if (h[j].t - h[i].t >= 300000) { out.push({ lat: h[i].lat, lng: h[i].lng, t0: h[i].t, t1: h[j].t }); i = j + 1; } else i++;
+    }
+    return out;
+  }
+
+  // ---- Arrêts ----
+  el('arrets').onclick = () => {
+    const c = modal('🛑 Arrêts de plus de 5 min'); lay.clearLayers();
+    const m = membres(); let n = 0;
+    m.forEach(([id, x]) => arrets(x.histo).forEach(a => {
+      n++;
+      const d = ligne(c, x.p.nom + ' · ' + hm(a.t0) + ' → ' + hm(a.t1) + ' (' + dur(a.t1 - a.t0) + ')');
+      d.onclick = () => { fermer(); carte.setView([a.lat, a.lng], 18); };
+      const t = document.createElement('span'); t.textContent = x.p.nom + ' · ' + dur(a.t1 - a.t0);
+      L.marker([a.lat, a.lng], { icon: L.divIcon({ className: '', html: '<div style="font-size:22px">🛑</div>', iconSize: [22, 22], iconAnchor: [11, 11] }) }).bindTooltip(t).addTo(lay);
+    }));
+    if (!n) ligne(c, m.length ? 'Aucun arrêt de plus de 5 min depuis l’ouverture de l’appli.' : 'Pas assez de données.');
+    c.appendChild(btn('🧹 Effacer les marqueurs', () => { lay.clearLayers(); fermer(); }, true));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Reconstitution multi-membres ----
+  let rec = null;
+  function fermerRec() {
+    if (!rec) return;
+    clearInterval(rec.i); rec.panel.remove();
+    Object.values(rec.marks).forEach(m => m.remove()); Object.values(rec.lines).forEach(l => l.remove());
+    rec = null;
+  }
+  el('reconst').onclick = () => {
+    fermerRec();
+    const mem = membres();
+    if (!mem.length) return toast('Pas assez de données à rejouer.');
+    let t0 = Infinity, t1 = 0;
+    mem.forEach(([id, x]) => { t0 = Math.min(t0, x.histo[0].t); t1 = Math.max(t1, x.histo[x.histo.length - 1].t); });
+    if (t1 - t0 < 5000) return toast('Pas assez de durée à rejouer.');
+    const marks = {}, lines = {}, idx = {};
+    mem.forEach(([id, x]) => {
+      const nom = document.createElement('span'); nom.textContent = x.p.nom;
+      marks[id] = L.circleMarker([x.histo[0].lat, x.histo[0].lng], { radius: 9, color: '#fff', weight: 2, fillColor: couleur(id), fillOpacity: 1 }).bindTooltip(nom, { permanent: true, direction: 'top' }).addTo(carte);
+      lines[id] = L.polyline([], { color: couleur(id), weight: 3 }).addTo(carte);
+      idx[id] = -2;
+    });
+    const panel = document.createElement('div');
+    panel.style.cssText = 'position:fixed;left:10px;right:10px;bottom:70px;background:#111;color:#fff;padding:10px;border-radius:12px;z-index:9998;font-size:14px';
+    const lab = document.createElement('div'); lab.style.cssText = 'text-align:center;font-weight:700';
+    const sl = document.createElement('input'); sl.type = 'range'; sl.min = 0; sl.max = 1000; sl.value = 0; sl.style.cssText = 'padding:0;margin:6px 0';
+    const rw = document.createElement('div'); rw.style.cssText = 'display:flex;gap:6px';
+    const bP = btn('▶', () => {}); const bV = btn('×1', () => {}); const bF = btn('✖', () => fermerRec(), true);
+    [bP, bV, bF].forEach(b => { b.style.marginTop = '0'; rw.appendChild(b); });
+    panel.append(lab, sl, rw); document.body.appendChild(panel);
+    let vit = 1, joue = false;
+    const aller = T => {
+      lab.textContent = '⏪ ' + new Date(T).toLocaleTimeString();
+      mem.forEach(([id, x]) => {
+        const hh = x.histo; let k = -1;
+        for (let i = 0; i < hh.length && hh[i].t <= T; i++) k = i;
+        const m = marks[id];
+        if (k < 0) { m.setStyle({ opacity: 0, fillOpacity: 0 }); lines[id].setLatLngs([]); idx[id] = -1; return; }
+        m.setStyle({ opacity: 1, fillOpacity: 1 }); m.setLatLng([hh[k].lat, hh[k].lng]);
+        if (idx[id] !== k) { idx[id] = k; lines[id].setLatLngs(hh.slice(0, k + 1).map(p => [p.lat, p.lng])); }
+      });
+    };
+    sl.oninput = () => aller(t0 + (t1 - t0) * sl.value / 1000);
+    bP.onclick = () => { joue = !joue; bP.textContent = joue ? '⏸' : '▶'; };
+    bV.onclick = () => { vit = vit === 1 ? 2 : vit === 2 ? 4 : 1; bV.textContent = '×' + vit; };
+    rec = { panel, marks, lines, i: setInterval(() => {
+      if (!joue) return;
+      let v = parseFloat(sl.value) + 3.3 * vit;
+      if (v >= 1000) { v = 1000; joue = false; bP.textContent = '▶'; }
+      sl.value = v; aller(t0 + (t1 - t0) * v / 1000);
+    }, 100) };
+    aller(t0);
+    carte.fitBounds(L.latLngBounds(mem.flatMap(([id, x]) => x.histo.map(p => [p.lat, p.lng]))), { padding: [40, 40] });
+  };
+
+  // ---- Anomalies ----
+  function analyse(x) {
+    const h = x.histo, r = { demi: 0, sauts: 0, vmax: 0 };
+    let ref = h[0], prevB = null;
+    for (let i = 1; i < h.length; i++) {
+      const d = carte.distance([h[i - 1].lat, h[i - 1].lng], [h[i].lat, h[i].lng]), dt = (h[i].t - h[i - 1].t) / 1000;
+      if (dt > 0) { const v = d / dt; if (v > 40) r.sauts++; else r.vmax = Math.max(r.vmax, v); }
+      if (carte.distance([ref.lat, ref.lng], [h[i].lat, h[i].lng]) >= 25) {
+        const b = relevement([ref.lat, ref.lng], [h[i].lat, h[i].lng]);
+        if (prevB != null) { let a = Math.abs(b - prevB); if (a > 180) a = 360 - a; if (a > 150) r.demi++; }
+        prevB = b; ref = h[i];
+      }
+    }
+    r.arrets = arrets(h).length; return r;
+  }
+  el('anomal').onclick = () => {
+    const c = modal('⚠️ Anomalies'); const m = membres();
+    if (!m.length) ligne(c, 'Pas assez de données.');
+    m.forEach(([id, x]) => {
+      const r = analyse(x), flags = [];
+      if (r.demi >= 2) flags.push('⚠️ ' + r.demi + ' demi-tours');
+      if (r.sauts) flags.push('⚠️ ' + r.sauts + ' saut(s) de position impossibles');
+      ligne(c, x.p.nom + ' · vmax ' + Math.round(r.vmax * 3.6) + ' km/h · ' + r.arrets + ' arrêt(s) · ' + (flags.length ? flags.join(' · ') : '✅ rien d’anormal'));
+    });
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Interception (où sera-t-il dans 5 et 10 min) ----
+  let intL = null;
+  el('intercept').onclick = () => {
+    if (intL) { intL.remove(); intL = null; return toast('🎯 Projection effacée'); }
+    const x = window.adminCtl && window.adminCtl.vise(); if (!x || !x.p) return;
+    const v = x.p.vit || 0;
+    if (v < 0.5) return toast('🎯 ' + x.p.nom + ' est quasi immobile : pas de projection.');
+    let cap = x.p.cap;
+    if (cap == null) { const h = x.histo; for (let i = h.length - 2; i >= 0; i--) if (carte.distance([h[i].lat, h[i].lng], [x.p.lat, x.p.lng]) >= 10) { cap = relevement([h[i].lat, h[i].lng], [x.p.lat, x.p.lng]); break; } }
+    if (cap == null) return toast('Cap inconnu : pas assez de déplacement.');
+    const g = L.layerGroup();
+    [[5, '#f59e0b'], [10, '#dc2626']].forEach(([mn, col]) => {
+      const d = v * 60 * mn, q = destination(x.p.lat, x.p.lng, cap, d);
+      g.addLayer(L.polyline([[x.p.lat, x.p.lng], q], { color: col, weight: 3, dashArray: '6 8' }));
+      g.addLayer(L.circle(q, { radius: Math.max(30, d * 0.25 + (x.p.acc || 0)), color: col, weight: 2, fillOpacity: 0.1 }).bindTooltip('Dans ' + mn + ' min'));
+    });
+    intL = g.addTo(carte);
+    toast('🎯 ' + x.p.nom + ' : projection à 5 et 10 min (cap ' + Math.round(cap) + '°, ' + Math.round(v * 3.6) + ' km/h). Touche à nouveau pour effacer.');
+  };
+
+  // ---- Temps de réponse vers un membre ----
+  el('reponse').onclick = () => {
+    const x = window.adminCtl && window.adminCtl.vise(); if (!x || !x.p) return;
+    const c = modal('🆘 Réponse vers ' + x.p.nom);
+    const eta = (d, kmh) => { const m = d * 1.3 / (kmh / 3.6) / 60; return m < 1 ? '< 1 min' : Math.round(m) + ' min'; };
+    const lignes = [];
+    if (maPos) lignes.push(['🙋 Toi', carte.distance([maPos.lat, maPos.lng], [x.p.lat, x.p.lng])]);
+    for (const [id, y] of window.gensG) if (y !== x && y.p && Date.now() - y.p.t < 60000) lignes.push(['👤 ' + y.p.nom, carte.distance([y.p.lat, y.p.lng], [x.p.lat, x.p.lng])]);
+    lignes.sort((a, b) => a[1] - b[1]);
+    if (!lignes.length) ligne(c, 'Aucun autre membre actif.');
+    lignes.forEach(l => ligne(c, l[0] + ' · ' + fm(l[1]) + ' · à pied ' + eta(l[1], 5) + ' · à moto ' + eta(l[1], 30)));
+    const n = document.createElement('div'); n.style.cssText = 'font-size:12px;color:#666;margin-top:8px'; n.textContent = 'Estimation : distance × 1,3 pour tenir compte des routes.'; c.appendChild(n);
+    el('modalGenerique').hidden = false;
+  };
+})();

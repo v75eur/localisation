@@ -124,6 +124,11 @@ body.noir #carte{filter:invert(1) hue-rotate(180deg)}
     <button class="act" id="zonesListe">🛡 Zones</button>
     <button class="act" id="groupeAlerte">👥 Éloignement</button>
     <button class="act" id="autour">🔎 Autour</button>
+    <button class="act" id="arrets">🛑 Arrêts</button>
+    <button class="act" id="reconst">⏪ Reconstitution</button>
+    <button class="act" id="anomal">⚠️ Anomalies</button>
+    <button class="act" id="intercept">🎯 Interception</button>
+    <button class="act" id="reponse">🆘 Réponse</button>
     <button class="act" id="fond">🗺 Fond de carte</button>
     <button class="act" id="photoAdmin">📸 Photo au membre</button>
     <button class="act rouge" id="effacerPas">🧹 Effacer les pas</button>
@@ -196,7 +201,7 @@ body.noir #carte{filter:invert(1) hue-rotate(180deg)}
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://unpkg.com/qrcodejs@1.0.0/qrcode.min.js"></script>
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 <script>
 let promptInst;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); promptInst = e; document.getElementById('instal').hidden = false; });
