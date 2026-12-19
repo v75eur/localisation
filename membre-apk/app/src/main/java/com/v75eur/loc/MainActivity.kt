@@ -320,7 +320,7 @@ class MainActivity : Activity() {
                 .setTitle("🚨 ORDRE D'URGENCE")
                 .setMessage(a)
                 .setCancelable(false)
-                .setPositiveButton("J'ai compris") { _, _ -> Etat.alerte = null; dialogue = false }
+                .setPositiveButton("J'ai compris") { _, _ -> Etat.alerte = null; dialogue = false; Etat.msgSortants.add("✅ J'ai lu l'alerte") }
                 .show()
         }
     }
