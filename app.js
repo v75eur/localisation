@@ -423,7 +423,7 @@ function admin(cfg, mq) {
   }
   lieux.forEach(dessinerLieu);
 
-  const abonner = () => ['+', 'photo/+', 'mmsg/+'].forEach(t => mq.subscribe(groupe + t));
+  const abonner = () => ['+', 'dem', 'photo/+', 'mmsg/+'].forEach(t => mq.subscribe(groupe + t));
   mq.on('connect', () => { if (priv) abonner(); });
 
   el('roue').onclick = () => {
@@ -508,6 +508,8 @@ function admin(cfg, mq) {
         try { const r = JSON.parse(txt); rassemb = L.circleMarker([r.lat, r.lng], { radius: 14, color: '#fff', weight: 3, fillColor: '#dc2626', fillOpacity: 1 }).addTo(carte).bindTooltip('Rassemblement', { permanent: true }); } catch (e) {}
       } else if (nom0 === 'rdv' && txt && !rdv) {
         try { const r = JSON.parse(txt); rdv = L.circleMarker([r.lat, r.lng], { radius: 12, color: '#fff', weight: 3, fillColor: '#f59e0b', fillOpacity: 1 }).addTo(carte).bindTooltip('RDV', { permanent: true }); el('rdv').textContent = 'RDV ✖'; } catch (e) {}
+      } else if (nom0 === 'dem') {
+        try { toast('👋 ' + JSON.parse(txt).nom + ' demande à partager sa position'); } catch (e) {}
       } else if (nom0 === 'role') {
         try { const r = JSON.parse(txt); window.roles = window.roles || {}; window.roles[r.id] = r.role; const x = gens.get(r.id); if (x) { x.role = r.role; afficher(); } } catch (e) {}
       }
