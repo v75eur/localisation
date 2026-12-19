@@ -1475,3 +1475,169 @@ function reglagesUI(cfg, mq) {
     el('modalGenerique').hidden = false;
   };
 })();
+
+
+// ═══ ZONES-LOT1 : tracé libre, zones qualifiées, alertes, éloignement ═══
+(function () {
+  const COL = { interdite: '#dc2626', sure: '#16a34a', surveillee: '#f59e0b' };
+  const LIB = { interdite: '🔴 Interdite', sure: '🟢 Sûre', surveillee: '🟠 Surveillée' };
+  let zones = [], charge = false, seuil = 20, elo = 0;
+  try { zones = JSON.parse(localStorage.getItem('zones') || '[]'); } catch (e) { zones = []; }
+  try { seuil = parseInt(localStorage.getItem('zseuil') || '20', 10) || 20; elo = parseInt(localStorage.getItem('eloign') || '0', 10) || 0; } catch (e) {}
+  const lay = L.layerGroup().addTo(carte);
+  const sauver = () => { try { localStorage.setItem('zones', JSON.stringify(zones)); } catch (e) { toast('⚠️ Zones non sauvegardées (stockage plein)'); } };
+  const dedans = (p, ring) => {
+    let d = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[i], b = ring[j];
+      if (((a[1] > p[1]) !== (b[1] > p[1])) && (p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0])) d = !d;
+    }
+    return d;
+  };
+  const fermer = () => { el('modalGenerique').hidden = true; };
+
+  function dessinerZone(z) {
+    const t = document.createElement('span'); t.textContent = z.nom + ' (' + (LIB[z.type] || z.type) + ')';
+    const poly = L.polygon(z.pts, { color: COL[z.type] || '#555', weight: 3, fillOpacity: 0.15 }).bindTooltip(t, { sticky: true }).addTo(lay);
+    poly.on('click', () => {
+      if (mode) return;
+      el('modalTitre').textContent = '🛡 ' + z.nom;
+      const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+      const i = document.createElement('div'); i.textContent = (LIB[z.type] || z.type) + ' · ' + z.pts.length + ' points'; c.appendChild(i);
+      c.appendChild(btn('🎯 Voir', () => { fermer(); carte.fitBounds(poly.getBounds(), { padding: [40, 40] }); }));
+      c.appendChild(btn('🗑 Supprimer', () => { if (!confirm('Supprimer « ' + z.nom + ' » ?')) return; zones = zones.filter(q => q !== z); sauver(); redessiner(); fermer(); toast('🗑 Zone supprimée'); }, true));
+      el('modalGenerique').hidden = false;
+    });
+  }
+  function redessiner() { lay.clearLayers(); zones.forEach(dessinerZone); }
+
+  // ---- Tracé libre au doigt ----
+  let mode = false, trace = false, pts = [], live = null, lastPx = null;
+  const cont = carte.getContainer();
+  function ajouter(e) {
+    const ll = carte.mouseEventToLatLng(e), px = carte.latLngToContainerPoint(ll);
+    if (lastPx && px.distanceTo(lastPx) < 8) return;
+    lastPx = px; pts.push(ll);
+    if (!live) live = L.polyline([], { color: '#f59e0b', weight: 4 }).addTo(carte);
+    live.setLatLngs(pts);
+  }
+  function sortirMode() {
+    mode = false; trace = false;
+    carte.dragging.enable(); carte.touchZoom.enable(); carte.doubleClickZoom.enable();
+    cont.style.touchAction = '';
+    el('zoneDessin').textContent = '✏️ Dessiner une zone';
+  }
+  cont.addEventListener('pointerdown', e => { if (!mode) return; e.preventDefault(); trace = true; pts = []; lastPx = null; if (live) { live.remove(); live = null; } ajouter(e); }, { passive: false });
+  cont.addEventListener('pointermove', e => { if (mode && trace) { e.preventDefault(); ajouter(e); } }, { passive: false });
+  const fin = () => {
+    if (!mode || !trace) return;
+    trace = false;
+    const p = pts.slice(); pts = [];
+    if (live) { live.remove(); live = null; }
+    if (p.length < 4) { toast('Trace trop courte : dessine une boucle.'); return; }
+    sortirMode();
+    let r = p.map(q => [+q.lat.toFixed(6), +q.lng.toFixed(6)]);
+    if (r.length > 300) { const n = r.length; r = Array.from({ length: 300 }, (_, i) => r[Math.floor(i * (n - 1) / 299)]); }
+    const apercu = L.polygon(r, { color: '#f59e0b', weight: 3, dashArray: '4 6' }).addTo(carte);
+    const nom = (prompt('Nom de la zone :') || '').trim().slice(0, 30);
+    if (!nom) { apercu.remove(); return; }
+    el('modalTitre').textContent = 'Qualité de « ' + nom + ' »';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const n2 = document.createElement('div'); n2.style.fontSize = '12px'; n2.textContent = 'Interdite : alerte à l’entrée · Sûre : alerte à la sortie · Surveillée : entrée, sortie et mouvement'; c.appendChild(n2);
+    ['interdite', 'sure', 'surveillee'].forEach(t => c.appendChild(btn(LIB[t], () => {
+      apercu.remove(); zones.push({ id: Date.now() + '', nom, type: t, pts: r }); sauver(); redessiner(); fermer(); toast('🛡 Zone « ' + nom + ' » créée');
+    })));
+    c.appendChild(btn('Annuler', () => { apercu.remove(); fermer(); }, true));
+    el('modalGenerique').hidden = false;
+  };
+  cont.addEventListener('pointerup', fin);
+  cont.addEventListener('pointercancel', fin);
+  el('zoneDessin').onclick = () => {
+    if (mode) { sortirMode(); return; }
+    mode = true;
+    carte.dragging.disable(); carte.touchZoom.disable(); carte.doubleClickZoom.disable();
+    cont.style.touchAction = 'none';
+    el('zoneDessin').textContent = '✖ Annuler le dessin';
+    toast('✏️ Pose le doigt sur la carte et trace une boucle, puis relâche.');
+  };
+
+  // ---- Liste des zones et seuil de mouvement ----
+  el('zonesListe').onclick = () => {
+    el('modalTitre').textContent = '🛡 Zones (' + zones.length + ')';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const info = document.createElement('div'); info.style.marginBottom = '6px'; info.textContent = 'Seuil de mouvement dans une zone : ' + seuil + ' m'; c.appendChild(info);
+    const g = document.createElement('div'); g.className = 'grille';
+    [10, 20, 30].forEach(v => g.appendChild(btn(v + ' m', () => { seuil = v; try { localStorage.setItem('zseuil', String(v)); } catch (e) {} toast('Seuil de mouvement : ' + v + ' m'); fermer(); })));
+    c.appendChild(g);
+    zones.forEach(z => c.appendChild(btn((LIB[z.type] || '') + ' · ' + z.nom, () => { fermer(); const b = L.polygon(z.pts).getBounds(); carte.fitBounds(b, { padding: [40, 40] }); })));
+    if (!zones.length) { const v = document.createElement('div'); v.textContent = 'Aucune zone. Touche « ✏️ Dessiner une zone ».'; c.appendChild(v); }
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Éloignement du groupe ----
+  el('groupeAlerte').onclick = () => {
+    el('modalTitre').textContent = '👥 Éloignement du groupe';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const info = document.createElement('div'); info.style.marginBottom = '6px';
+    info.textContent = elo ? 'Actif : alerte au-delà de ' + elo + ' m du reste du groupe' : 'Désactivé'; c.appendChild(info);
+    const g = document.createElement('div'); g.className = 'grille';
+    [50, 100, 200, 500].forEach(v => g.appendChild(btn(v + ' m', () => { elo = v; try { localStorage.setItem('eloign', String(v)); } catch (e) {} toast('👥 Alerte d’éloignement : ' + v + ' m'); fermer(); })));
+    c.appendChild(g);
+    c.appendChild(btn('Désactiver', () => { elo = 0; try { localStorage.setItem('eloign', '0'); } catch (e) {} toast('👥 Éloignement désactivé'); fermer(); }, true));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Surveillance (toutes les 2 s) ----
+  setInterval(() => {
+    if (!estAdmin()) return;
+    if (!charge) { charge = true; redessiner(); }
+    const g = window.gensG; if (!g) return;
+    const now = Date.now();
+    const vivants = [];
+    for (const [id, x] of g) {
+      if (!x.p || now - x.p.t > 60000) continue;
+      vivants.push(x);
+      const nom = String(x.p.nom), pos = [x.p.lat, x.p.lng];
+      x.zst = x.zst || {}; x.zanc = x.zanc || {}; x.zlast = x.zlast || {};
+      for (const z of zones) {
+        const d = dedans(pos, z.pts), avait = x.zst[z.id];
+        if (avait === undefined) {
+          x.zst[z.id] = d;
+          if (d) x.zanc[z.id] = pos;
+          if (d && z.type === 'interdite') toast('⛔ ' + nom + ' est dans la zone interdite « ' + z.nom + ' »', true);
+          continue;
+        }
+        if (d && !avait) {
+          x.zanc[z.id] = pos;
+          if (z.type === 'interdite') toast('⛔ ' + nom + ' est ENTRÉ en zone interdite « ' + z.nom + ' »', true);
+          else toast('📍 ' + nom + ' est entré dans « ' + z.nom + ' »');
+        }
+        if (!d && avait) {
+          if (z.type === 'sure') toast('⚠️ ' + nom + ' a QUITTÉ la zone sûre « ' + z.nom + ' »', true);
+          else toast('🚪 ' + nom + ' a quitté « ' + z.nom + ' »');
+        }
+        x.zst[z.id] = d;
+        if (d && z.type !== 'sure') {
+          const a = x.zanc[z.id];
+          if (!a) x.zanc[z.id] = pos;
+          else {
+            const dist = carte.distance(a, pos);
+            if (dist > Math.max(seuil, x.p.acc || 0) && now - (x.zlast[z.id] || 0) > 60000) {
+              x.zlast[z.id] = now; x.zanc[z.id] = pos;
+              toast('🏃 ' + nom + ' bouge dans « ' + z.nom + ' » (' + Math.round(dist) + ' m)', z.type === 'interdite');
+            }
+          }
+        }
+      }
+    }
+    if (elo && vivants.length >= 3 || elo && vivants.length === 2) {
+      for (const x of vivants) {
+        const autres = vivants.filter(q => q !== x);
+        const cx = autres.reduce((s, q) => s + q.p.lat, 0) / autres.length, cy = autres.reduce((s, q) => s + q.p.lng, 0) / autres.length;
+        const d = carte.distance([x.p.lat, x.p.lng], [cx, cy]);
+        if (d > elo && !x.eloigne) { x.eloigne = true; toast('👥 ' + x.p.nom + ' s’éloigne du groupe (' + Math.round(d) + ' m)', true); }
+        if (d < elo * 0.8 && x.eloigne) { x.eloigne = false; toast('👥 ' + x.p.nom + ' a rejoint le groupe'); }
+      }
+    }
+  }, 2000);
+})();
