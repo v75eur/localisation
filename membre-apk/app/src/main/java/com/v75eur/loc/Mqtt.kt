@@ -1,6 +1,7 @@
 package com.v75eur.loc
 
 import java.io.DataInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -8,12 +9,14 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-/** Client MQTT 3.1.1 minimal : connexion TLS, publication (retain), ping. */
-class MqttMini(private val host: String, private val port: Int) {
+/** Client MQTT 3.1.1 minimal : TLS, publication (retain), abonnement, réception, ping. */
+class MqttMini(private val host: String, private val port: Int, private val onMsg: (String, ByteArray) -> Unit) {
     @Volatile private var sock: Socket? = null
     @Volatile private var out: OutputStream? = null
     @Volatile var vivant = false
         private set
+    @Volatile var abonne = false
+    private var pid = 1
 
     private fun remLen(n: Int): ByteArray {
         var x = n
@@ -56,6 +59,7 @@ class MqttMini(private val host: String, private val port: Int) {
             s.soTimeout = 50000
             sock = s
             out = o
+            abonne = false
             vivant = true
             val t = Thread { lire(s, din) }
             t.isDaemon = true
@@ -70,7 +74,7 @@ class MqttMini(private val host: String, private val port: Int) {
     private fun lire(s: Socket, din: DataInputStream) {
         try {
             while (true) {
-                din.readUnsignedByte()
+                val h = din.readUnsignedByte()
                 var len = 0
                 var mult = 1
                 while (true) {
@@ -79,12 +83,46 @@ class MqttMini(private val host: String, private val port: Int) {
                     if ((b and 128) == 0) break
                     mult *= 128
                 }
-                if (len > 0) din.readFully(ByteArray(len))
+                if (len > 1000000) throw IOException("paquet trop gros")
+                val body = ByteArray(len)
+                if (len > 0) din.readFully(body)
+                if ((h shr 4) == 3 && len >= 2) {
+                    val tl = ((body[0].toInt() and 255) shl 8) or (body[1].toInt() and 255)
+                    if (2 + tl <= len) {
+                        val topic = String(body, 2, tl, Charsets.UTF_8)
+                        var off = 2 + tl
+                        if (((h shr 1) and 3) > 0) off += 2
+                        if (off <= len) {
+                            try { onMsg(topic, body.copyOfRange(off, len)) } catch (e: Exception) {}
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
         }
         if (sock === s) vivant = false
         try { s.close() } catch (e: Exception) {}
+    }
+
+    @Synchronized
+    fun abonner(topics: List<String>): Boolean {
+        val o = out ?: return false
+        if (!vivant) return false
+        return try {
+            var body = byteArrayOf((pid shr 8).toByte(), pid.toByte())
+            pid = if (pid >= 65000) 1 else pid + 1
+            for (t in topics) {
+                val b = t.toByteArray()
+                body = body + byteArrayOf((b.size shr 8).toByte(), b.size.toByte()) + b + byteArrayOf(0)
+            }
+            o.write(byteArrayOf(0x82.toByte()) + remLen(body.size) + body)
+            o.flush()
+            abonne = true
+            true
+        } catch (e: Exception) {
+            fermer()
+            false
+        }
     }
 
     @Synchronized
@@ -117,6 +155,7 @@ class MqttMini(private val host: String, private val port: Int) {
     @Synchronized
     fun fermer() {
         vivant = false
+        abonne = false
         try { sock?.close() } catch (e: Exception) {}
         sock = null
         out = null

@@ -17,8 +17,8 @@ private fun dist(a1: Double, o1: Double, a2: Double, o2: Double): Double {
     return r[0].toDouble()
 }
 
-/** Même logique que le site : rejet > 50 m, anti-saut, anti-dérive, mouvement confirmé, Kalman. */
-class FiltreGps {
+/** Même logique que le site, avec des seuils réglables (Reg) : précision, saut, dérive, confirmation, Kalman. */
+class FiltreGps(private val reg: () -> Reg) {
     private var maPos: Fix? = null
     private var dernierOK: DernierOK? = null
     private var cptMouv = 0
@@ -31,6 +31,7 @@ class FiltreGps {
 
     @Synchronized
     fun nouvelle(loc: Location) {
+        val r = reg()
         dernierSignal = System.currentTimeMillis()
         val acc = if (loc.hasAccuracy()) loc.accuracy.toDouble() else 9999.0
         val lat = loc.latitude
@@ -40,7 +41,7 @@ class FiltreGps {
         val cap: Double? = if (loc.hasBearing()) loc.bearing.toDouble() else null
         val alt: Double? = if (loc.hasAltitude()) loc.altitude else null
         val pr = dernierOK
-        if (acc > 50) { maPos?.acc = acc; return }
+        if (acc > r.prec) { maPos?.acc = acc; return }
         var d = 0.0
         if (pr != null) {
             d = dist(pr.lat, pr.lng, lat, lng)
@@ -48,8 +49,8 @@ class FiltreGps {
             val v0 = vit
             val bouge = (v0 != null && v0 >= 1.0) || d / dt >= 1.0
             cptMouv = if (bouge) cptMouv + 1 else 0
-            mouvConfirme = cptMouv >= 2
-            if (d / dt > 60 || (!mouvConfirme && d < max(10.0, acc * 0.8))) { maPos?.acc = acc; return }
+            mouvConfirme = cptMouv >= r.conf
+            if (d / dt > r.saut || (!mouvConfirme && d < max(r.derive, acc * r.sens))) { maPos?.acc = acc; return }
         }
         dernierOK = DernierOK(lat, lng, ts)
         if (vit == null && pr != null) {
@@ -66,11 +67,13 @@ class FiltreGps {
         maPos = Fix(lat, lng, acc, vit, cap, alt)
     }
 
-    /** Position lissée par Kalman, ou null si le GPS n'est pas assez précis. */
+    /** Position lissée (Kalman si activé), ou null si le GPS dépasse le seuil de précision. */
     @Synchronized
     fun pourEnvoi(): Lisse? {
+        val r = reg()
         val p = maPos ?: return null
-        if (p.acc > 50) return null
+        if (p.acc > r.prec) return null
+        if (!r.lisse) return Lisse(p.lat, p.lng, max(3.0, p.acc), p.vit, p.cap, p.alt)
         val accM = max(p.acc, 3.0)
         val tNow = System.currentTimeMillis()
         val old = kf
@@ -80,7 +83,7 @@ class FiltreGps {
             kf = k
         } else {
             k = old
-            val q = if (mouvConfirme) 4.0 else 0.3
+            val q = if (mouvConfirme) r.kq else r.kq * 0.075
             val dt = (tNow - k.t) / 1000.0
             k.v += dt * q * q
             k.t = tNow
@@ -95,6 +98,9 @@ class FiltreGps {
         }
         return Lisse(k.lat, k.lng, max(3.0, min(p.acc, sqrt(k.v))), p.vit, p.cap, p.alt)
     }
+
+    @Synchronized
+    fun affichage(): Fix? = maPos
 
     @Synchronized
     fun accActuelle(): Double = maPos?.acc ?: 9999.0

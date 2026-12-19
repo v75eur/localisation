@@ -24,7 +24,7 @@ object B64 {
     fun dec(s: String): ByteArray = Base64.decode(s, F)
 }
 
-class Cfg(val g: String, val pub: String)
+class Cfg(val g: String, val pub: String, val spub: String)
 
 object ConfigLoader {
     private const val URL_CFG = "https://v75eur.github.io/localisation/config.json"
@@ -36,7 +36,7 @@ object ConfigLoader {
             val txt = c.inputStream.bufferedReader().use { it.readText() }
             c.disconnect()
             val j = JSONObject(txt)
-            Cfg(j.getString("g"), j.getString("pub"))
+            Cfg(j.getString("g"), j.getString("pub"), j.optString("spub", ""))
         } catch (e: Exception) {
             null
         }
@@ -108,7 +108,7 @@ object Prefs {
     fun cfg(c: Context): Cfg? {
         val g = p(c).getString("g", null)
         val k = p(c).getString("pub", null)
-        return if (g != null && k != null) Cfg(g, k) else null
+        return if (g != null && k != null) Cfg(g, k, p(c).getString("spub", "") ?: "") else null
     }
-    fun setCfg(c: Context, v: Cfg) { p(c).edit().putString("g", v.g).putString("pub", v.pub).apply() }
+    fun setCfg(c: Context, v: Cfg) { p(c).edit().putString("g", v.g).putString("pub", v.pub).putString("spub", v.spub).apply() }
 }
