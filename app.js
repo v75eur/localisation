@@ -29,6 +29,11 @@ function icone(nom, c, cap) {
 }
 const btn = (txt, fn, rouge) => { const b = document.createElement('button'); b.className = 'act' + (rouge ? ' rouge' : ''); b.textContent = txt; b.onclick = fn; return b; };
 const estAdmin = () => document.body.classList.contains('admin');
+const REG_DEF = { prec: 50, derive: 10, sens: 0.8, conf: 2, iMouv: 3, iArret: 6, kq: 4, lisse: true, saut: 60 };
+const REG = Object.assign({}, REG_DEF);
+function recalcReg() {
+  Object.assign(REG, REG_DEF, estAdmin() ? (window.regL || {}) : Object.assign({}, window.regG || {}, window.regI || {}));
+}
 
 const journal = [];
 function journaliser(txt) {
@@ -108,14 +113,14 @@ function suivreMoi() {
     window.gpsTs = Date.now();
     const nv = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, vit: p.coords.speed, cap: p.coords.heading, alt: p.coords.altitude };
     const pr = window.dernierOK;
-    if (nv.acc > 50) { if (maPos) maPos.acc = nv.acc; return; }
+    if (nv.acc > REG.prec) { if (maPos) maPos.acc = nv.acc; return; }
     if (pr) {
       const d = carte.distance([pr.lat, pr.lng], [nv.lat, nv.lng]);
       const dt = Math.max(1, (p.timestamp - pr.ts) / 1000);
       const bouge = (nv.vit != null && nv.vit >= 1) || d / dt >= 1;
       window.cptMouv = bouge ? (window.cptMouv || 0) + 1 : 0;
-      window.mouvConfirme = window.cptMouv >= 2;
-      if (d / dt > 60 || (!window.mouvConfirme && d < Math.max(10, nv.acc * 0.8))) { if (maPos) maPos.acc = nv.acc; return; }
+      window.mouvConfirme = window.cptMouv >= REG.conf;
+      if (d / dt > REG.saut || (!window.mouvConfirme && d < Math.max(REG.derive, nv.acc * REG.sens))) { if (maPos) maPos.acc = nv.acc; return; }
     }
     window.dernierOK = { lat: nv.lat, lng: nv.lng, ts: p.timestamp };
     if (nv.vit == null && pr) {
@@ -156,6 +161,7 @@ setInterval(() => {
   try { await membre(cfg, mq); } catch (e) { console.error('membre', e); }
   admin(cfg, mq);
   outils(cfg, mq);
+  reglagesUI(cfg, mq);
   affichages();
 })();
 
@@ -163,9 +169,9 @@ setInterval(() => {
 function securiser(cfg, mq) {
   const P = 'suivi-groupe/' + cfg.g + '/';
   const ALG = { name: 'ECDSA', namedCurve: 'P-256' }, HASH = { name: 'ECDSA', hash: 'SHA-256' };
-  const LISTE = ['alerte', 'msg', 'rassemblement', 'chrono', 'vocal', 'rdv', 'admin', 'role', 'retirer', 'points', 'parcours'];
-  const signe = s => LISTE.includes(s) || s.startsWith('priv/') || s.startsWith('photoAdmin/');
-  const retenu = s => ['rassemblement', 'chrono', 'rdv', 'role', 'points', 'parcours', 'admin'].includes(s);
+  const LISTE = ['alerte', 'msg', 'rassemblement', 'chrono', 'vocal', 'rdv', 'admin', 'role', 'retirer', 'points', 'parcours', 'reglages'];
+  const signe = s => LISTE.includes(s) || s.startsWith('priv/') || s.startsWith('photoAdmin/') || s.startsWith('reglages/');
+  const retenu = s => ['rassemblement', 'chrono', 'rdv', 'role', 'points', 'parcours', 'admin'].includes(s) || s.startsWith('reglages');
   const enc = new TextEncoder();
   const vk = cfg.spub ? crypto.subtle.importKey('raw', bin(cfg.spub), ALG, false, ['verify']) : null;
   const pub0 = mq.publish.bind(mq), on0 = mq.on.bind(mq);
@@ -209,7 +215,7 @@ async function membre(cfg, mq) {
   const garder = async () => { try { ecran = await navigator.wakeLock.request('screen'); } catch (e) {} };
   document.addEventListener('visibilitychange', () => { if (actif && !document.hidden) garder(); });
 
-  const abo = () => ['msg', 'priv/' + moi, 'alerte', 'vocal', 'chrono', 'rassemblement', 'rdv', 'admin', 'retirer', 'photoAdmin/' + cfg.g].forEach(t => mq.subscribe(G + t));
+  const abo = () => ['msg', 'priv/' + moi, 'alerte', 'vocal', 'chrono', 'rassemblement', 'rdv', 'admin', 'retirer', 'reglages', 'reglages/' + moi, 'photoAdmin/' + cfg.g].forEach(t => mq.subscribe(G + t));
   mq.on('connect', abo); if (mq.connected) abo();
 
   const dest = window.destM = {}, mk = {};
@@ -222,6 +228,10 @@ async function membre(cfg, mq) {
   mq.on('message', (suj, m) => {
     if (estAdmin() || !suj.startsWith(G)) return;
     const s = suj.slice(G.length), txt = m.toString();
+    if (s === 'reglages' || s === 'reglages/' + moi) {
+      try { const r = txt ? JSON.parse(txt) : {}; if (s === 'reglages') window.regG = r; else window.regI = r; recalcReg(); if (txt) toast('⚙️ Réglages mis à jour par l’admin'); } catch (e) {}
+      return;
+    }
     if (s === 'retirer') { if (txt === moi && actif) { toast('🚫 Retiré par l’admin', true); el('stop').click(); } return; }
     if (s === 'alerte') {
       el('alerteTxt').textContent = txt || 'Ordre reçu'; el('alerteBox').hidden = false;
@@ -292,13 +302,13 @@ async function membre(cfg, mq) {
       }
       return;
     }
-    if (maPos.acc > 50) { el('etat').textContent = '🔍 Recherche GPS précis (±' + Math.round(maPos.acc) + ' m) — sors à l\'extérieur'; return; }
+    if (maPos.acc > REG.prec) { el('etat').textContent = '🔍 Recherche GPS précis (±' + Math.round(maPos.acc) + ' m) — sors à l\'extérieur'; return; }
     const accM = Math.max(maPos.acc, 3), tNow = Date.now();
     let kf = window.kf;
     if (!kf || tNow - kf.t > 120000) {
       kf = window.kf = { lat: maPos.lat, lng: maPos.lng, v: accM * accM, t: tNow, ts: window.dernierOK && window.dernierOK.ts };
     } else {
-      const q = window.mouvConfirme ? 4 : 0.3, dt = (tNow - kf.t) / 1000;
+      const q = window.mouvConfirme ? REG.kq : REG.kq * 0.075, dt = (tNow - kf.t) / 1000;
       kf.v += dt * q * q; kf.t = tNow;
       if (!window.dernierOK || kf.ts !== window.dernierOK.ts) {
         const K = kf.v / (kf.v + accM * accM);
@@ -306,7 +316,7 @@ async function membre(cfg, mq) {
         kf.v = (1 - K) * kf.v; kf.ts = window.dernierOK && window.dernierOK.ts;
       }
     }
-    const lisse = { lat: kf.lat, lng: kf.lng, acc: Math.max(3, Math.min(maPos.acc, Math.sqrt(kf.v))), vit: maPos.vit, cap: maPos.cap, alt: maPos.alt };
+    const lisse = !REG.lisse ? { lat: maPos.lat, lng: maPos.lng, acc: Math.max(3, maPos.acc), vit: maPos.vit, cap: maPos.cap, alt: maPos.alt } : { lat: kf.lat, lng: kf.lng, acc: Math.max(3, Math.min(maPos.acc, Math.sqrt(kf.v))), vit: maPos.vit, cap: maPos.cap, alt: maPos.alt };
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify({ ...lisse, nom: el('nom').value.trim(), t: Date.now(), sos, bat }))));
     if (!actif || pausee) return;
@@ -337,7 +347,7 @@ async function membre(cfg, mq) {
     try { localStorage.setItem('nom', nom); } catch (e) {}
     actif = true; montrer(true); el('etat').textContent = 'Recherche du GPS...';
     garder(); suivreMoi();
-    const boucle = () => { if (!actif) return; envoyer(); minuteur = setTimeout(boucle, window.mouvConfirme ? 3000 : 6000); };
+    const boucle = () => { if (!actif) return; envoyer(); minuteur = setTimeout(boucle, (window.mouvConfirme ? REG.iMouv : REG.iArret) * 1000); };
     boucle();
   };
   el('demande').onclick = () => {
@@ -410,7 +420,7 @@ function admin(cfg, mq) {
   let rdv = null, attendreRdv = false, rejeu = null, lieux = [], rassemb = null, chronoStart = null, chronoTimer = null;
   let poly = null, attendrePoly = false, polyPts = [], connexions = [], attente = false;
   const LIMITE = 120;
-  const RESERVE = ['msg', 'alerte', 'priv', 'rdv', 'admin', 'chrono', 'vocal', 'retirer', 'role', 'points', 'parcours', 'rassemblement', 'dem', 'photo', 'photoAdmin', 'mmsg'];
+  const RESERVE = ['msg', 'alerte', 'priv', 'rdv', 'admin', 'chrono', 'vocal', 'retirer', 'role', 'points', 'parcours', 'rassemblement', 'dem', 'photo', 'photoAdmin', 'mmsg', 'reglages'];
   window.getRdv = () => rdv; window.getRass = () => rassemb;
   window.tracesGardees = [];
   try { lieux = JSON.parse(localStorage.getItem('lieux') || '[]'); } catch (e) {}
@@ -1307,4 +1317,80 @@ function affichages() {
       veille = undefined; suivreMoi();
     }
   }, 15000);
+}
+
+
+// ═══ RÉGLAGES DES FILTRES (curseurs) ═══
+function reglagesUI(cfg, mq) {
+  const G = 'suivi-groupe/' + cfg.g + '/';
+  try { window.regL = JSON.parse(localStorage.getItem('regL') || '{}'); } catch (e) { window.regL = {}; }
+  window.regEnv = { g: {}, i: {} };
+  recalcReg(); setInterval(recalcReg, 2000);
+  const DEFS = [
+    ['prec', 'Seuil de précision (m)', 10, 150, 5],
+    ['derive', 'Anti-dérive à l’arrêt (m)', 0, 30, 1],
+    ['sens', 'Sensibilité dérive (× précision)', 0, 2, 0.1],
+    ['conf', 'Positions pour confirmer un pas', 1, 5, 1],
+    ['iMouv', 'Envoi en mouvement (s)', 1, 10, 1],
+    ['iArret', 'Envoi à l’arrêt (s)', 2, 30, 1],
+    ['kq', 'Réactivité du lissage', 1, 10, 0.5],
+    ['saut', 'Anti-saut (m/s)', 10, 200, 5]
+  ];
+  const FAIBLE = { prec: 100, derive: 6, sens: 0.5, conf: 2, iMouv: 4, iArret: 8, kq: 4, lisse: true, saut: 80 };
+  let aboFait = false;
+  const abo = () => { mq.subscribe(G + 'reglages'); mq.subscribe(G + 'reglages/+'); };
+  setInterval(() => { if (estAdmin() && !aboFait) { aboFait = true; abo(); } }, 1000);
+  mq.on('connect', () => { if (aboFait) abo(); });
+  mq.on('message', (suj, m) => {
+    if (!estAdmin() || !suj.startsWith(G + 'reglages')) return;
+    let r = {}; try { const t = m.toString(); r = t ? JSON.parse(t) : {}; } catch (e) { return; }
+    if (suj === G + 'reglages') window.regEnv.g = r; else window.regEnv.i[suj.slice((G + 'reglages/').length)] = r;
+  });
+  const envoyer = (cible, obj) => {
+    if (cible === 'moi') {
+      window.regL = obj || {};
+      try { localStorage.setItem('regL', JSON.stringify(window.regL)); } catch (e) {}
+      recalcReg(); toast('⚙️ Réglages appliqués à ton téléphone'); return;
+    }
+    if (!window.sigPriv) return toast('❌ Reconnecte-toi en admin', true);
+    mq.publish(cible === 'g' ? G + 'reglages' : G + 'reglages/' + cible, obj ? JSON.stringify(obj) : '', { retain: true });
+    if (cible === 'g') window.regEnv.g = obj || {}; else window.regEnv.i[cible] = obj || {};
+    toast('⚙️ Réglages envoyés');
+  };
+  el('reglages').onclick = () => {
+    el('modalTitre').textContent = '⚙️ Réglages des filtres';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const sel = document.createElement('select');
+    sel.style.cssText = 'width:100%;padding:10px;font-size:16px;margin-bottom:8px';
+    const opt = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); };
+    opt('g', '👥 Tout le groupe'); opt('moi', '🙋 Moi (admin)');
+    for (const [id, x] of (window.gensG || [])) if (x.p) opt(id, '👤 ' + x.p.nom);
+    c.appendChild(sel);
+    const lignes = document.createElement('div'); c.appendChild(lignes);
+    const champs = {};
+    const valeurs = () => { const v = sel.value; return Object.assign({}, REG_DEF, v === 'g' ? window.regEnv.g : v === 'moi' ? window.regL : (window.regEnv.i[v] || {})); };
+    const remplir = v => {
+      lignes.textContent = '';
+      for (const d of DEFS) {
+        const row = document.createElement('div'); row.style.marginTop = '8px';
+        const lab = document.createElement('div'); lab.style.cssText = 'display:flex;justify-content:space-between;font-size:13px';
+        const t = document.createElement('span'); t.textContent = d[1];
+        const val = document.createElement('b'); val.textContent = v[d[0]];
+        lab.append(t, val);
+        const inp = document.createElement('input'); inp.type = 'range';
+        inp.min = d[2]; inp.max = d[3]; inp.step = d[4]; inp.value = v[d[0]]; inp.style.cssText = 'padding:0;margin-top:2px';
+        inp.oninput = () => { val.textContent = inp.value; };
+        champs[d[0]] = inp; row.append(lab, inp); lignes.appendChild(row);
+      }
+      const lr = document.createElement('label'); lr.style.cssText = 'display:block;margin-top:10px;font-size:14px';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = v.lisse !== false; cb.style.cssText = 'width:auto;margin-right:8px';
+      lr.append(cb, 'Lissage activé'); champs.lisse = cb; lignes.appendChild(lr);
+    };
+    const lire = () => { const o = {}; for (const d of DEFS) o[d[0]] = parseFloat(champs[d[0]].value); o.lisse = champs.lisse.checked; return o; };
+    sel.onchange = () => remplir(valeurs()); remplir(valeurs());
+    c.appendChild(btn('✔ Appliquer', () => envoyer(sel.value, lire())));
+    c.appendChild(btn('📱 Téléphone faible', () => { remplir(Object.assign({}, REG_DEF, FAIBLE)); envoyer(sel.value, FAIBLE); }));
+    c.appendChild(btn('↺ Valeurs par défaut', () => { envoyer(sel.value, null); remplir(REG_DEF); }, true));
+    el('modalGenerique').hidden = false;
+  };
 }
