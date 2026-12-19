@@ -959,3 +959,350 @@ function admin(cfg, mq) {
   };
   el('fermer').onclick = () => location.reload();
 }
+
+// ═══ ITINÉRAIRE (commun admin/membre) ═══
+async function tracerItineraire(vers, nom) {
+  if (!maPos) { toast('Ta position pas encore trouvée.'); return null; }
+  if (window.itinLayer) { window.itinLayer.remove(); window.itinLayer = null; }
+  try {
+    const r = await (await fetch('https://router.project-osrm.org/route/v1/driving/' + maPos.lng + ',' + maPos.lat + ';' + vers.lng + ',' + vers.lat + '?overview=full&geometries=geojson')).json();
+    const t = r.routes[0];
+    window.itinLayer = L.polyline(t.geometry.coordinates.map(c => [c[1], c[0]]), { color: '#2563eb', weight: 5 }).addTo(carte);
+    carte.fitBounds(window.itinLayer.getBounds(), { padding: [40, 40] });
+    return '🛣️ ' + nom + ' : ' + (t.distance / 1000).toFixed(2) + ' km · ' + Math.round(t.duration / 60) + ' min';
+  } catch (e) {
+    window.itinLayer = L.polyline([[maPos.lat, maPos.lng], [vers.lat, vers.lng]], { color: '#2563eb', weight: 3, dashArray: '6 8' }).addTo(carte);
+    carte.fitBounds(window.itinLayer.getBounds(), { padding: [40, 40] });
+    return '➖ ' + nom + ' : ' + fm(carte.distance([maPos.lat, maPos.lng], [vers.lat, vers.lng])) + ' à vol d’oiseau (routes indisponibles)';
+  }
+}
+function menuDest(opts) {
+  el('modalTitre').textContent = '🧭 Aller vers…';
+  const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+  opts.forEach(o => c.appendChild(btn(o.nom, async () => {
+    el('modalGenerique').hidden = true;
+    const t = await tracerItineraire(o.pos, o.nom.replace(/^\S+\s/, ''));
+    if (t) { toast(t); el('info').textContent = t; }
+  })));
+  c.appendChild(btn('✖ Effacer l’itinéraire', () => {
+    el('modalGenerique').hidden = true;
+    if (window.itinLayer) { window.itinLayer.remove(); window.itinLayer = null; }
+    el('info').textContent = '';
+  }, true));
+  el('modalGenerique').hidden = false;
+}
+
+// ═══ OUTILS : messages, points, parcours, pas, historique ═══
+function outils(cfg, mq) {
+  const G = 'suivi-groupe/' + cfg.g + '/';
+  el('modalFermer').onclick = () => el('modalGenerique').hidden = true;
+
+  // ---- Membre → admin (chiffré) ----
+  el('msgAdmin').onclick = async () => {
+    const M = window.MC;
+    if (!M) return toast('Pas encore prêt, réessaie dans un instant.');
+    if (!mq.connected) return toast('Pas de connexion', true);
+    const txt = (prompt('Message à l’admin :') || '').trim().slice(0, 200);
+    if (!txt) return;
+    const nom = el('nom').value.trim() || localStorage.getItem('nom') || 'Membre';
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, M.k, new TextEncoder().encode(JSON.stringify({ nom, txt, t: Date.now() }))));
+    mq.publish(G + 'mmsg/' + M.moi, b64(new Uint8Array([...M.ephPub, ...iv, ...c])), { retain: false });
+    toast('✉️ Message envoyé à l’admin');
+  };
+
+  // ---- Abonnements communs ----
+  const abo = () => ['points', 'parcours'].forEach(t => mq.subscribe(G + t));
+  mq.on('connect', abo); if (mq.connected) abo();
+
+  // ---- Points marqués ----
+  const lay = L.layerGroup().addTo(carte);
+  window.ptsPartages = [];
+  const publierPts = l => mq.publish(G + 'points', JSON.stringify(l), { retain: true });
+  function dessinerPts(list) {
+    lay.clearLayers(); window.ptsPartages = list;
+    list.forEach((q, i) => {
+      const t = document.createElement('span'); t.textContent = q.n;
+      L.marker([q.lat, q.lng], { icon: L.divIcon({ className: '', html: '<div style="font-size:24px">📌</div>', iconSize: [24, 24], iconAnchor: [6, 22] }) })
+        .bindTooltip(t, { permanent: true, direction: 'right' })
+        .on('click', () => { if (estAdmin() && confirm('Supprimer « ' + q.n + ' » ?')) publierPts(list.filter((_, j) => j !== i)); })
+        .addTo(lay);
+    });
+  }
+  let modeP = false;
+  el('ptMarquer').onclick = () => {
+    modeP = !modeP;
+    el('ptMarquer').textContent = modeP ? '✖ Annuler le marquage' : '📌 Marquer un point';
+    if (modeP) toast('📌 Touche la carte à l’endroit à marquer.');
+  };
+  carte.on('click', e => {
+    if (!modeP) return;
+    modeP = false; el('ptMarquer').textContent = '📌 Marquer un point';
+    if (window.ptsPartages.length >= 30) return toast('30 points maximum.');
+    const n = (prompt('Nom du point :') || '').trim().slice(0, 30);
+    if (!n) return;
+    publierPts(window.ptsPartages.concat([{ n, lat: +e.latlng.lat.toFixed(6), lng: +e.latlng.lng.toFixed(6) }]));
+    toast('📌 Point « ' + n + ' » partagé');
+  });
+
+  // ---- Parcours partagé ----
+  let couche = null, pts = [], ver = 0, mode = 0, wp = [], wpMk = [], horsM = false, finiM = false;
+  const badge = document.createElement('div'); badge.id = 'badgeParc'; badge.hidden = true;
+  carte.getContainer().appendChild(badge);
+  const bp = el('parcours'), bu = el('parcoursUndo');
+  const valide = r => r && Array.isArray(r.pts) && r.pts.length >= 2 && r.pts.every(p => Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number');
+  const proj = (lat, lng, ref) => ({ x: (lng - ref.lng) * 111320 * Math.cos(ref.lat * Math.PI / 180), y: (lat - ref.lat) * 110540 });
+  function ecart(route, pos) {
+    let best = Infinity, bi = 0, bt = 0;
+    for (let i = 0; i < route.length - 1; i++) {
+      const a = proj(route[i][0], route[i][1], pos), b = proj(route[i + 1][0], route[i + 1][1], pos);
+      const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+      let t = l2 ? (-a.x * dx - a.y * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(a.x + t * dx, a.y + t * dy);
+      if (d < best) { best = d; bi = i; bt = t; }
+    }
+    let reste = carte.distance(route[bi], route[bi + 1]) * (1 - bt);
+    for (let i = bi + 1; i < route.length - 1; i++) reste += carte.distance(route[i], route[i + 1]);
+    return { d: best, reste };
+  }
+  function dessinerParcours(r) {
+    if (couche) { couche.remove(); couche = null; }
+    pts = []; ver++; horsM = false; finiM = false;
+    if (valide(r)) {
+      pts = r.pts;
+      const g = L.layerGroup();
+      L.polyline(pts, { color: '#fff', weight: 9, opacity: 0.8 }).addTo(g);
+      L.polyline(pts, { color: '#16a34a', weight: 5, opacity: 0.9 }).addTo(g);
+      const w = Array.isArray(r.wp) ? r.wp.filter(p => Array.isArray(p) && typeof p[0] === 'number') : [];
+      w.forEach((p, i) => { const fin = i === w.length - 1; L.circleMarker(p, { radius: 11, color: '#fff', weight: 2, fillColor: fin ? '#111' : '#16a34a', fillOpacity: 1 }).bindTooltip(i === 0 ? 'Départ' : fin ? 'Arrivée' : 'Étape ' + i, { permanent: true, direction: 'top' }).addTo(g); });
+      couche = g.addTo(carte);
+    }
+    lab();
+  }
+  function lab() {
+    bp.textContent = mode === 1 ? '✔ Valider (' + wp.length + ' pts)' : (pts.length ? '✖ Effacer le parcours' : '🛣️ Tracer un parcours');
+    bu.hidden = mode !== 1;
+  }
+  const nettoyerWp = () => { wpMk.forEach(m => m.remove()); wpMk = []; wp = []; };
+  async function calculParcours(P) {
+    try {
+      const r = await (await fetch('https://router.project-osrm.org/route/v1/driving/' + P.map(p => p[1] + ',' + p[0]).join(';') + '?overview=full&geometries=geojson')).json();
+      const t = r.routes[0];
+      return { line: t.geometry.coordinates.map(c => [+c[1].toFixed(5), +c[0].toFixed(5)]), km: t.distance / 1000, min: Math.round(t.duration / 60), route: true };
+    } catch (e) {
+      let km = 0; for (let i = 0; i < P.length - 1; i++) km += carte.distance(P[i], P[i + 1]) / 1000;
+      return { line: P.map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]), km, min: 0, route: false };
+    }
+  }
+  const alleger = line => { if (line.length <= 400) return line; const n = line.length; return Array.from({ length: 400 }, (_, i) => line[Math.floor(i * (n - 1) / 399)]); };
+  bp.onclick = async () => {
+    if (mode === 0) {
+      if (pts.length) { mq.publish(G + 'parcours', '', { retain: true }); dessinerParcours(null); toast('🛣️ Parcours effacé'); return; }
+      mode = 1; nettoyerWp(); lab(); toast('🛣️ Touche la carte : départ, étapes, arrivée. Puis Valider.'); return;
+    }
+    if (wp.length < 2) return toast('Pose au moins 2 points.');
+    bp.disabled = true;
+    const r = await calculParcours(wp);
+    const data = { pts: alleger(r.line), wp: wp.map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]), km: r.km, min: r.min };
+    mq.publish(G + 'parcours', JSON.stringify(data), { retain: true });
+    mode = 0; nettoyerWp(); dessinerParcours(data);
+    carte.fitBounds(L.polyline(pts).getBounds(), { padding: [40, 40] });
+    toast(r.route ? '🛣️ Parcours publié : ' + r.km.toFixed(1) + ' km' : '➖ Routes indisponibles : parcours en ligne droite');
+    bp.disabled = false; lab();
+  };
+  bu.onclick = () => { wp.pop(); const m = wpMk.pop(); if (m) m.remove(); lab(); };
+  carte.on('click', e => {
+    if (mode !== 1) return;
+    if (wp.length >= 25) return toast('25 points maximum.');
+    wp.push([e.latlng.lat, e.latlng.lng]);
+    wpMk.push(L.circleMarker(e.latlng, { radius: 10, color: '#fff', weight: 2, fillColor: '#16a34a', fillOpacity: 1 }).bindTooltip(String(wp.length), { permanent: true, direction: 'top' }).addTo(carte));
+    lab();
+  });
+  mq.on('message', (suj, m) => {
+    if (suj !== G + 'points' && suj !== G + 'parcours') return;
+    const txt = m.toString();
+    if (suj === G + 'points') {
+      try { const l = txt ? JSON.parse(txt) : []; if (Array.isArray(l)) dessinerPts(l.filter(q => q && typeof q.lat === 'number' && typeof q.lng === 'number' && typeof q.n === 'string').slice(0, 30)); } catch (e) {}
+      return;
+    }
+    if (!txt) { dessinerParcours(null); return; }
+    try { const r = JSON.parse(txt); if (!valide(r)) return; dessinerParcours(r); if (!estAdmin()) toast('🛣️ Parcours reçu : ' + (r.km ? r.km.toFixed(1) + ' km' : 'suis la ligne verte')); } catch (e) {}
+  });
+  setInterval(() => {
+    if (!pts.length || !maPos) badge.hidden = true;
+    else {
+      const e = ecart(pts, maPos), hors = e.d > 60;
+      badge.hidden = false; badge.style.background = hors ? '#b91c1c' : '#166534';
+      badge.textContent = hors ? '⚠️ Hors parcours ' + fm(e.d) + ' · reste ' + fm(e.reste) : '🛣️ Reste ' + fm(e.reste);
+      if (!estAdmin()) {
+        if (hors && !horsM) { horsM = true; toast('⚠️ Tu es hors du parcours (' + fm(e.d) + ')', true); }
+        if (e.d < 40) horsM = false;
+        if (e.reste < 30 && e.d < 40 && !finiM) { finiM = true; toast('🏁 Parcours terminé !'); }
+      }
+    }
+    if (pts.length && estAdmin() && window.gensG) for (const [id, x] of window.gensG) {
+      if (!x.p) continue;
+      if (x.verP !== ver) { x.verP = ver; x.horsP = false; x.finiP = false; }
+      const e = ecart(pts, x.p); x.parc = e;
+      if (e.d > 60 && !x.horsP) { x.horsP = true; toast('⚠️ ' + x.p.nom + ' est hors parcours (' + fm(e.d) + ')', true); }
+      if (e.d < 40 && x.horsP) { x.horsP = false; toast('✅ ' + x.p.nom + ' est revenu sur le parcours'); }
+      if (e.reste < 30 && e.d < 40 && !x.finiP) { x.finiP = true; toast('🏁 ' + x.p.nom + ' a terminé le parcours'); }
+    }
+  }, 2000);
+
+  // ---- Itinéraire à la carte (admin) ----
+  el('itinMulti').onclick = () => {
+    const cand = [];
+    if (maPos) cand.push({ nom: '🙋 Moi', pos: [maPos.lat, maPos.lng] });
+    const r = window.getRdv && window.getRdv(); if (r) cand.push({ nom: '📍 RDV', pos: [r.getLatLng().lat, r.getLatLng().lng] });
+    const g = window.getRass && window.getRass(); if (g) cand.push({ nom: '🚩 Rassemblement', pos: [g.getLatLng().lat, g.getLatLng().lng] });
+    window.ptsPartages.forEach(q => cand.push({ nom: '📌 ' + q.n, pos: [q.lat, q.lng] }));
+    if (window.gensG) for (const [id, x] of window.gensG) if (x.p) cand.push({ nom: '👤 ' + x.p.nom, pos: [x.p.lat, x.p.lng] });
+    if (cand.length < 2) return toast('Il faut au moins 2 points disponibles.');
+    const ordre = [];
+    el('modalTitre').textContent = '🧭 Itinéraire à la carte';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const note = document.createElement('div'); note.style.cssText = 'font-size:12px;color:#666;margin-bottom:6px';
+    note.textContent = 'Touche les points dans l’ordre du trajet. Touche à nouveau pour retirer.';
+    c.appendChild(note);
+    const maj = () => bs.forEach((b, i) => { const k = ordre.indexOf(cand[i]); b.textContent = (k >= 0 ? (k + 1) + '. ' : '') + cand[i].nom; b.style.background = k >= 0 ? '#2563eb' : ''; });
+    const bs = cand.map(o => { const b = btn(o.nom, () => { const i = ordre.indexOf(o); if (i >= 0) ordre.splice(i, 1); else if (ordre.length < 25) ordre.push(o); maj(); }); c.appendChild(b); return b; });
+    const ok2 = () => ordre.length >= 2 || (toast('Choisis au moins 2 points.'), false);
+    c.appendChild(btn('🧭 Tracer pour moi', async () => {
+      if (!ok2()) return;
+      el('modalGenerique').hidden = true;
+      const P = ordre.map(o => o.pos), r = await calculParcours(P);
+      if (window.itinLayer) window.itinLayer.remove();
+      const fg = L.featureGroup([L.polyline(r.line, { color: '#2563eb', weight: 5, dashArray: r.route ? null : '6 8' })]);
+      P.forEach((p, i) => fg.addLayer(L.circleMarker(p, { radius: 11, color: '#fff', weight: 2, fillColor: '#2563eb', fillOpacity: 1 }).bindTooltip(String(i + 1), { permanent: true, direction: 'top' })));
+      window.itinLayer = fg.addTo(carte); carte.fitBounds(fg.getBounds(), { padding: [40, 40] });
+      const t = (r.route ? '🛣️ ' : '➖ ') + r.km.toFixed(1) + ' km' + (r.min ? ' · ~' + r.min + ' min' : '') + ' · ' + P.length + ' points';
+      toast(t); el('info').textContent = t;
+    }));
+    c.appendChild(btn('📡 Tracer et envoyer aux membres', async () => {
+      if (!ok2()) return;
+      if (!mq.connected) return toast('Pas de connexion', true);
+      el('modalGenerique').hidden = true;
+      const P = ordre.map(o => o.pos), r = await calculParcours(P);
+      mq.publish(G + 'parcours', JSON.stringify({ pts: alleger(r.line), wp: P.map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]), km: r.km, min: r.min }), { retain: true });
+      toast('📡 Itinéraire envoyé aux membres : ' + r.km.toFixed(1) + ' km');
+    }));
+    c.appendChild(btn('↺ Réinitialiser', () => { ordre.length = 0; maj(); }, true));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Effacer les pas ----
+  const effacerMes = () => { if (monTrace) monTrace.setLatLngs([]); if (anciens) anciens.setLatLngs([]); saved = []; try { localStorage.removeItem('mespas'); } catch (e) {} };
+  const effacerMembre = id => { const x = window.gensG.get(id); if (!x) return; x.trace.setLatLngs([]); x.histo = []; x.dist = 0; };
+  const effacerGardees = () => { window.tracesGardees.forEach(t => t.remove()); window.tracesGardees = []; };
+  el('effacerMesPas').onclick = () => { if (confirm('Effacer tous tes pas ?')) { effacerMes(); toast('🧹 Tes pas sont effacés'); } };
+  el('effacerPas').onclick = () => {
+    el('modalTitre').textContent = '🧹 Effacer les pas';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const f = () => { el('modalGenerique').hidden = true; };
+    c.appendChild(btn('🧹 Mes pas (admin)', () => { effacerMes(); f(); toast('🧹 Tes pas sont effacés'); }));
+    for (const [id, x] of window.gensG) if (x.p) c.appendChild(btn('🧹 ' + x.p.nom, () => { effacerMembre(id); f(); toast('🧹 Pas de ' + x.p.nom + ' effacés'); }));
+    c.appendChild(btn('🧹 Anciennes traces (membres partis)', () => { effacerGardees(); f(); toast('🧹 Anciennes traces effacées'); }));
+    c.appendChild(btn('🗑 TOUT effacer', () => { if (!confirm('Effacer les pas de tout le monde ?')) return; effacerMes(); effacerGardees(); for (const id of window.gensG.keys()) effacerMembre(id); f(); toast('🗑 Tous les pas sont effacés'); }, true));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Historique 7 jours ----
+  setInterval(() => {
+    if (!estAdmin()) return;
+    for (const [id, x] of window.gensG) {
+      if (!x.p || !x.histo.length) continue;
+      try {
+        const k = 'arch_' + id, a = JSON.parse(localStorage.getItem(k) || 'null') || { nom: x.p.nom, pts: [] };
+        a.nom = x.p.nom; let last = a.pts[a.pts.length - 1];
+        for (const p of x.histo) {
+          if (last && p.t <= last.t) continue;
+          if (last && carte.distance([last.lat, last.lng], [p.lat, p.lng]) < 10) continue;
+          last = { lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), t: p.t }; a.pts.push(last);
+        }
+        a.pts = a.pts.filter(p => p.t >= Date.now() - 7 * 864e5).slice(-3000);
+        localStorage.setItem(k, JSON.stringify(a));
+      } catch (e) {}
+    }
+  }, 10000);
+  const masquer = () => { if (window.histLayer) { window.histLayer.remove(); window.histLayer = null; } };
+  el('histo').onclick = function ouvrir() {
+    el('modalTitre').textContent = '💾 Historique (7 jours)';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const liste = Object.keys(localStorage).filter(k => k.startsWith('arch_')).map(k => { try { const a = JSON.parse(localStorage.getItem(k)); return { k, id: k.slice(5), nom: a.nom, pts: a.pts || [] }; } catch (e) { return null; } }).filter(a => a && a.pts.length);
+    if (!liste.length) { c.textContent = 'Aucun historique enregistré pour le moment.'; el('modalGenerique').hidden = false; return; }
+    c.appendChild(btn('🙈 Masquer les traces affichées', () => { masquer(); toast('Traces masquées'); }));
+    liste.forEach(a => {
+      const d = document.createElement('div'); d.style.cssText = 'border-top:1px solid #ddd;margin-top:10px;padding-top:8px';
+      const t = document.createElement('div'); t.textContent = a.nom + ' · ' + a.pts.length + ' pts · ' + new Date(a.pts[0].t).toLocaleString();
+      const r = document.createElement('div'); r.className = 'grille';
+      r.append(
+        btn('👁 Voir', () => { masquer(); window.histLayer = L.polyline(a.pts.map(p => [p.lat, p.lng]), { color: couleur(a.id), weight: 3 }).addTo(carte); carte.fitBounds(window.histLayer.getBounds(), { padding: [40, 40] }); el('modalGenerique').hidden = true; }),
+        btn('📤 GPX', () => {
+          const x = '<?xml version="1.0"?><gpx version="1.1" creator="localisation"><trk><trkseg>' + a.pts.map(p => '<trkpt lat="' + p.lat + '" lon="' + p.lng + '"><time>' + new Date(p.t).toISOString() + '</time></trkpt>').join('') + '</trkseg></trk></gpx>';
+          const l = document.createElement('a'); l.href = URL.createObjectURL(new Blob([x])); l.download = 'trajet_' + String(a.nom).replace(/\W+/g, '_') + '.gpx'; l.click();
+        }),
+        btn('🗑 Effacer', () => { if (!confirm('Effacer la trace de ' + a.nom + ' ?')) return; localStorage.removeItem(a.k); effacerMembre(a.id); masquer(); toast('🗑 Trace de ' + a.nom + ' effacée'); el('histo').onclick(); }, true)
+      );
+      d.append(t, r); c.appendChild(d);
+    });
+    el('modalGenerique').hidden = false;
+  };
+}
+
+// ═══ AFFICHAGES : vitesse, marqueurs, départ, anti-gel ═══
+function affichages() {
+  const b = document.createElement('div'); b.id = 'badgeCarte'; b.textContent = '⏳ GPS...';
+  carte.getContainer().appendChild(b);
+  let dern = null, v = 0, moiDep = null;
+  const flag = () => L.divIcon({ className: '', html: '<div style="font-size:22px;line-height:22px">🚩</div>', iconSize: [22, 22], iconAnchor: [4, 20] });
+  const dep = {};
+  setInterval(() => {
+    if (maPos) {
+      const now = Date.now();
+      if (!dern || dern.lat !== maPos.lat || dern.lng !== maPos.lng) {
+        if (dern) { const dt = (now - dern.t) / 1000; if (dt > 0 && dt < 30) v = 0.5 * v + 0.5 * ((maPos.vit != null && maPos.vit >= 0) ? maPos.vit : carte.distance([dern.lat, dern.lng], [maPos.lat, maPos.lng]) / dt); }
+        dern = { lat: maPos.lat, lng: maPos.lng, t: now };
+      } else if (now - dern.t > 8000) v = 0;
+      const k = v * 3.6, txt = modeVit(k) + ' ' + Math.round(k) + ' km/h';
+      b.textContent = txt;
+      try { if (monPoint) monPoint.setTooltipContent('<b>Moi</b><i>' + txt + '</i>'); } catch (e) {}
+      if (!moiDep) moiDep = L.marker([maPos.lat, maPos.lng], { icon: flag(), zIndexOffset: -100 }).addTo(carte).bindTooltip('Départ · Moi · ' + new Date().toLocaleTimeString());
+    }
+    const g = window.gensG; if (!g) return;
+    const now = Date.now();
+    for (const [id, x] of g) {
+      if (!x.p) continue;
+      const frais = now - x.p.t < 15000, k = frais ? (x.p.vit || 0) * 3.6 : null;
+      const ic = k == null ? '📡' : modeVit(k);
+      x.nom.textContent = '';
+      const n = document.createElement('b'); n.textContent = String(x.p.nom).slice(0, 30);
+      const i2 = document.createElement('i'); i2.textContent = k == null ? '📡 —' : ic + ' ' + Math.round(k) + ' km/h';
+      x.nom.append(n, i2);
+      const pin = x.point.getElement() && x.point.getElement().querySelector('.pin');
+      if (pin) pin.style.borderColor = k == null ? '#9ca3af' : k < 1 ? '#fff' : k < 7 ? '#22c55e' : k < 20 ? '#f59e0b' : '#ef4444';
+      const h = x.histo[0];
+      if (h && !dep[id]) dep[id] = L.marker([h.lat, h.lng], { icon: flag(), zIndexOffset: -100 }).addTo(carte).bindTooltip('Départ · ' + x.p.nom + ' · ' + new Date(h.t).toLocaleTimeString());
+      if (!h && dep[id]) { dep[id].remove(); delete dep[id]; }
+    }
+    for (const id of Object.keys(dep)) if (!g.has(id)) { dep[id].remove(); delete dep[id]; }
+  }, 1000);
+
+  // anti-gel
+  let verrou = null;
+  const verrouiller = async () => { if (verrou || document.hidden || !estAdmin()) return; try { verrou = await navigator.wakeLock.request('screen'); verrou.onrelease = () => { verrou = null; }; } catch (e) {} };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (window.mqG && !window.mqG.connected) window.mqG.reconnect();
+    verrouiller(); if (window.afficherG) window.afficherG();
+    try { carte.invalidateSize(); } catch (e) {}
+  });
+  setInterval(verrouiller, 10000);
+  setInterval(() => { if (window.afficherG && !document.hidden) window.afficherG(); }, 2000);
+  setInterval(() => {
+    if (veille !== undefined && !document.hidden && Date.now() - (window.gpsTs || 0) > 30000) {
+      try { navigator.geolocation.clearWatch(veille); } catch (e) {}
+      veille = undefined; suivreMoi();
+    }
+  }, 15000);
+}
