@@ -508,7 +508,7 @@ function admin(cfg, mq) {
       try {
         const u = bin(txt), kk = await cleAES(await publique(u.slice(0, 65)), priv, 'decrypt');
         const d = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(65, 77) }, kk, u.slice(77))));
-        if (typeof d.txt === 'string') { toast('💬 ' + String(d.nom || 'Membre').slice(0, 30) + ' : ' + d.txt.slice(0, 200), true); journaliser('💬 ' + d.nom + ' : ' + d.txt); }
+        if (typeof d.txt === 'string') { if (window.surMmsg) window.surMmsg(d, parts[1]); toast('💬 ' + String(d.nom || 'Membre').slice(0, 30) + ' : ' + d.txt.slice(0, 200), true); journaliser('💬 ' + d.nom + ' : ' + d.txt); }
       } catch (e) {}
       return;
     }
@@ -1795,4 +1795,93 @@ function reglagesUI(cfg, mq) {
     const n = document.createElement('div'); n.style.cssText = 'font-size:12px;color:#666;margin-top:8px'; n.textContent = 'Estimation : distance × 1,3 pour tenir compte des routes.'; c.appendChild(n);
     el('modalGenerique').hidden = false;
   };
+})();
+
+
+// ═══ LOT3 : ordres préparés, export journal, accusés de réception ═══
+(function () {
+  const DEF = [['Repli immédiat', 'alerte'], ['Rassemblement au point de ralliement', 'msg'], ['Attente : ne bougez plus', 'msg'], ['Avancer', 'msg'], ['Rendez compte de votre situation', 'msg']];
+  let ord = DEF;
+  try { const o = JSON.parse(localStorage.getItem('ordres') || 'null'); if (Array.isArray(o) && o.length) ord = o; } catch (e) {}
+  const sauver = () => { try { localStorage.setItem('ordres', JSON.stringify(ord)); } catch (e) {} };
+  const fermer = () => { el('modalGenerique').hidden = true; };
+  const acks = {};
+  window.surMmsg = (d, id) => { if (typeof d.txt === 'string' && d.txt.startsWith('✅ J')) acks[id] = { nom: String(d.nom || '?'), t: Date.now() }; };
+
+  function lune() {
+    const S = 29.530588853, j = (Date.now() - Date.UTC(2000, 0, 6, 18, 14)) / 864e5, p = ((j % S) + S) % S;
+    const e = ['🌑 Nouvelle lune', '🌒 Premier croissant', '🌓 Premier quartier', '🌔 Gibbeuse croissante', '🌕 Pleine lune', '🌖 Gibbeuse décroissante', '🌗 Dernier quartier', '🌘 Dernier croissant'];
+    return e[Math.floor(p / S * 8 + 0.5) % 8] + ' (' + Math.round((1 - Math.cos(2 * Math.PI * p / S)) / 2 * 100) + ' % éclairée)';
+  }
+
+  // ---- Ordres préparés ----
+  el('ordres').onclick = function ouvrir() {
+    el('modalTitre').textContent = '⚡ Ordres préparés';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const P = 'suivi-groupe/' + window.cfgG.g + '/';
+    ord.forEach(o => c.appendChild(btn((o[1] === 'alerte' ? '🚨 ' : '✉️ ') + o[0], () => {
+      if (!confirm('Envoyer à tout le groupe : « ' + o[0] + ' » ?')) return;
+      window.mqG.publish(P + (o[1] === 'alerte' ? 'alerte' : 'msg'), o[0], { retain: false });
+      toast((o[1] === 'alerte' ? '🚨 Alerte envoyée : ' : '✉️ Message envoyé : ') + o[0]); fermer();
+    }, o[1] === 'alerte')));
+    c.appendChild(btn('➕ Ajouter un ordre', () => {
+      const t = (prompt('Texte de l’ordre :') || '').trim().slice(0, 120); if (!t) return;
+      const al = confirm('Alerte rouge (plein écran) ?\nOK = alerte rouge, Annuler = simple message');
+      ord = ord.concat([[t, al ? 'alerte' : 'msg']]); sauver(); ouvrir();
+    }));
+    c.appendChild(btn('↺ Ordres par défaut', () => { ord = DEF; sauver(); ouvrir(); }, true));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Export du journal ----
+  el('jExport').onclick = () => {
+    const l = journal.map(e => new Date(e.t).toLocaleString() + ' — ' + e.txt);
+    const txt = 'JOURNAL DE MISSION — ' + new Date().toLocaleString() + '\nLune : ' + lune() + '\nMembres suivis : ' + (window.gensG ? window.gensG.size : 0) + '\n\n' + (l.join('\n') || 'Aucun événement.');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([txt], { type: 'text/plain' }));
+    a.download = 'journal_' + Date.now() + '.txt'; a.click();
+    toast('📄 Journal exporté (' + l.length + ' lignes)');
+  };
+
+  // ---- Accusés de réception ----
+  el('accuses').onclick = function ouvrir() {
+    el('modalTitre').textContent = '✅ Accusés de lecture';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const al = window.derAlerte;
+    if (!al) { c.textContent = 'Aucune alerte envoyée depuis l’ouverture de l’appli.'; el('modalGenerique').hidden = false; return; }
+    const t = document.createElement('div'); t.style.cssText = 'font-weight:700;margin-bottom:6px';
+    t.textContent = '🚨 « ' + al.txt + ' » à ' + new Date(al.t).toLocaleTimeString(); c.appendChild(t);
+    const non = [];
+    for (const [id, x] of (window.gensG || [])) {
+      if (!x.p) continue;
+      const a = acks[id], lu = a && a.t >= al.t;
+      const d = document.createElement('div'); d.style.cssText = 'padding:6px 0;border-top:1px solid #ddd';
+      d.textContent = (lu ? '✅ ' : '⏳ ') + x.p.nom + (lu ? ' · lu à ' + new Date(a.t).toLocaleTimeString() : ' · pas encore lu'); c.appendChild(d);
+      if (!lu) non.push(id);
+    }
+    if (non.length) c.appendChild(btn('🔔 Relancer les non-lus (' + non.length + ')', () => {
+      const P = 'suivi-groupe/' + window.cfgG.g + '/';
+      non.forEach(id => window.mqG.publish(P + 'priv/' + id, 'Merci de confirmer la lecture de l’alerte : ' + al.txt, { retain: false }));
+      toast('🔔 Relance envoyée à ' + non.length + ' membre(s)'); fermer();
+    }));
+    c.appendChild(btn('↻ Actualiser', ouvrir));
+    el('modalGenerique').hidden = false;
+  };
+
+  // ---- Branchement (attend que la connexion existe) ----
+  const init = setInterval(() => {
+    const mq = window.mqG, M = window.MC;
+    if (!mq || !window.cfgG || !M) return;
+    clearInterval(init);
+    const P = 'suivi-groupe/' + window.cfgG.g + '/', p0 = mq.publish;
+    mq.publish = (t, m, o, cb) => { if (t === P + 'alerte' && m) window.derAlerte = { t: Date.now(), txt: String(m) }; return p0(t, m, o, cb); };
+    el('alerteOk').addEventListener('click', async () => {
+      try {
+        if (!mq.connected) return;
+        const nom = el('nom').value.trim() || localStorage.getItem('nom') || 'Membre';
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, M.k, new TextEncoder().encode(JSON.stringify({ nom, txt: '✅ J’ai lu l’alerte', t: Date.now() }))));
+        mq.publish(P + 'mmsg/' + M.moi, b64(new Uint8Array([...M.ephPub, ...iv, ...c])), { retain: false });
+      } catch (e) {}
+    });
+  }, 500);
 })();
