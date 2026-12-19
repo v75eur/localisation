@@ -1,4 +1,4 @@
-const C = 'loc-v4';
+const C = 'loc-v5';
 const F = [
   './', './index.html', './app.js', './config.json', './manifest.json',
   './icon-192.png', './icon-512.png',

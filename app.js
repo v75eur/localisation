@@ -1394,3 +1394,84 @@ function reglagesUI(cfg, mq) {
     el('modalGenerique').hidden = false;
   };
 }
+
+
+// ═══ AUTOUR-UI : météo, lieux proches, fonds de carte (sans clé) ═══
+(function () {
+  const OT = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17, attribution: 'OpenTopoMap' });
+  const CY = L.tileLayer('https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png', { maxZoom: 20, attribution: 'CyclOSM' });
+  const FONDS = [['🗺 Plan', plan], ['🛰 Satellite', satellite], ['⛰ Relief', OT], ['🚲 Pistes et chemins', CY]];
+  el('fond').onclick = () => {
+    el('modalTitre').textContent = '🗺 Fond de carte';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    FONDS.forEach(f => c.appendChild(btn(f[0], () => {
+      FONDS.forEach(g => g[1].remove()); f[1].addTo(carte);
+      el('modalGenerique').hidden = true;
+    })));
+    el('modalGenerique').hidden = false;
+  };
+
+  const lay = L.layerGroup().addTo(carte);
+  const cache = {};
+  const CODES = [[0, '☀️ Ciel dégagé'], [3, '⛅ Nuageux'], [48, '🌫 Brouillard'], [67, '🌧 Pluie'], [77, '❄️ Neige'], [82, '🌦 Averses'], [99, '⛈ Orage']];
+  const ciel = c => (CODES.find(x => c <= x[0]) || [0, '—'])[1];
+  const TYPES = { hospital: '🏥 Hôpital', clinic: '🏥 Clinique', pharmacy: '💊 Pharmacie', police: '🚓 Police', fuel: '⛽ Station' };
+  const hm = t => String(t || '').slice(11, 16);
+
+  async function meteo(p) {
+    const r = await (await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + p.lat + '&longitude=' + p.lng +
+      '&current=temperature_2m,precipitation,wind_speed_10m,weather_code&daily=sunrise,sunset&timezone=auto&forecast_days=1')).json();
+    const c = r.current;
+    return ciel(c.weather_code) + ' · ' + Math.round(c.temperature_2m) + ' °C · pluie ' + c.precipitation + ' mm · vent ' + Math.round(c.wind_speed_10m) + ' km/h'
+      + ' · ☀️ ' + hm(r.daily.sunrise[0]) + ' → ' + hm(r.daily.sunset[0]);
+  }
+  async function lieux(p) {
+    const q = '[out:json][timeout:20];(nwr["amenity"~"^(hospital|clinic|pharmacy|police)$"](around:3000,' + p.lat + ',' + p.lng + ');nwr["amenity"="fuel"](around:3000,' + p.lat + ',' + p.lng + '););out center tags 80;';
+    const r = await (await fetch('https://overpass-api.de/api/interpreter', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(q) })).json();
+    return (r.elements || []).map(e => {
+      const la = e.lat != null ? e.lat : e.center && e.center.lat, ln = e.lon != null ? e.lon : e.center && e.center.lon;
+      if (la == null || ln == null) return null;
+      const ty = TYPES[e.tags && e.tags.amenity] || '📍 Lieu';
+      return { nom: (e.tags && e.tags.name) || ty, ty, lat: la, lng: ln, d: carte.distance([p.lat, p.lng], [la, ln]) };
+    }).filter(Boolean).sort((a, b) => a.d - b.d).slice(0, 15);
+  }
+
+  function cibles() {
+    const o = [];
+    if (maPos) o.push({ nom: '🙋 Moi', lat: maPos.lat, lng: maPos.lng });
+    if (window.gensG) for (const [id, x] of window.gensG) if (x.p) o.push({ nom: '👤 ' + x.p.nom, lat: x.p.lat, lng: x.p.lng });
+    const c = carte.getCenter(); o.push({ nom: '🎯 Centre de la carte', lat: c.lat, lng: c.lng });
+    return o;
+  }
+  async function analyser(p) {
+    el('modalTitre').textContent = '🔎 Autour de ' + p.nom.replace(/^\S+\s/, '');
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    const m = document.createElement('div'); m.textContent = '⏳ Météo...'; m.style.fontWeight = '700';
+    const l = document.createElement('div'); l.textContent = '⏳ Lieux proches...'; l.style.marginTop = '8px';
+    c.append(m, l);
+    c.appendChild(btn('🧹 Effacer les marqueurs', () => { lay.clearLayers(); el('modalGenerique').hidden = true; }, true));
+    el('modalGenerique').hidden = false;
+    const cle = p.lat.toFixed(3) + ',' + p.lng.toFixed(3);
+    const k = cache[cle];
+    try { m.textContent = k && Date.now() - k.t < 120000 && k.m ? k.m : await meteo(p); } catch (e) { m.textContent = 'Météo indisponible.'; }
+    let L2 = null;
+    try { L2 = k && Date.now() - k.t < 120000 && k.l ? k.l : await lieux(p); } catch (e) { l.textContent = 'Lieux indisponibles (service saturé, réessaie dans une minute).'; }
+    cache[cle] = { t: Date.now(), m: m.textContent.startsWith('Météo indisp') ? null : m.textContent, l: L2 };
+    if (!L2) return;
+    lay.clearLayers();
+    l.textContent = '';
+    if (!L2.length) { l.textContent = 'Aucun lieu répertorié dans 3 km (la carte OpenStreetMap est parfois incomplète ici).'; return; }
+    L2.forEach(x => {
+      const row = document.createElement('div'); row.style.cssText = 'padding:6px 0;border-top:1px solid #ddd';
+      row.textContent = x.ty + ' · ' + x.nom + ' · ' + fm(x.d); l.appendChild(row);
+      const t = document.createElement('span'); t.textContent = x.nom;
+      L.circleMarker([x.lat, x.lng], { radius: 7, color: '#fff', weight: 2, fillColor: '#0ea5e9', fillOpacity: 1 }).bindTooltip(t).addTo(lay);
+    });
+  }
+  el('autour').onclick = () => {
+    el('modalTitre').textContent = '🔎 Autour de...';
+    const c = el('modalContenu'); c.textContent = ''; c.style.whiteSpace = '';
+    cibles().forEach(p => c.appendChild(btn(p.nom, () => analyser(p))));
+    el('modalGenerique').hidden = false;
+  };
+})();
